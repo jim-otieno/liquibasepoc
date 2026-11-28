@@ -20,6 +20,14 @@
 // READER_HOLD_S seconds after the DDL first queues behind it, so every run
 // meets the same contention, however long Liquibase takes to start.
 //
+// ARM picks the migration strategy:
+//   expand-contract  the phase model (default): expand, migrate, harden, contract,
+//                    with the app rolled v1 -> v2 -> v3 -> v4 between phases
+//   naive            the A0 baseline: db/changelog/db.changelog-naive.yaml applies the rename and a
+//                    plain index in one release while v1 serves traffic, then the
+//                    app is rolled straight to v4 ("migrate, then deploy")
+// Both arms share LOCK_TIMEOUT and the long reader, so a campaign can cross them.
+//
 // Experiment runs: pipelines/Jenkinsfile.matrix starts this job once per run
 // of a campaign, with RUN_TAG and EXPERIMENT_DIR set; the run then copies its
 // results to EXPERIMENT_DIR/RUN_TAG on the controller.
@@ -42,6 +50,46 @@ def mark(String phase, String event) {
   sh("#!/bin/bash\nscripts/mark.sh \"\$RESULTS\" ${phase} ${event}")
 }
 
+boolean naiveArm() { return (params.ARM ?: 'expand-contract') == 'naive' }
+
+// Start the long reader (INJECT_LONG_READER) before a schema change: it holds
+// customer until the DDL queues behind it, then READER_HOLD_S seconds more.
+def startReader() {
+  if (params.INJECT_LONG_READER) {
+    withRds('''
+      JENKINS_NODE_COOKIE=dontKillMe nohup python experiments/long_reader.py \
+        --hold-after-block-s "$READER_HOLD_S" --out "$RESULTS/long_reader.txt" \
+        > "$RESULTS/long_reader.log" 2>&1 &
+      echo $! > "$RESULTS/long_reader.pid"
+      sleep 1
+      echo "long reader holding customer until the DDL queues behind it, then $READER_HOLD_S s more"
+    ''')
+  }
+}
+
+// After the schema change: the reader must not still hold the table for the next DDL.
+def stopReader() {
+  if (params.INJECT_LONG_READER) {
+    sh '''#!/bin/bash
+      pid="$(cat "$RESULTS/long_reader.pid" 2>/dev/null || true)"
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        echo "long reader still running after the schema change; stopping it"; kill "$pid" || true; sleep 1
+      fi
+      cat "$RESULTS/long_reader.txt" 2>/dev/null || cat "$RESULTS/long_reader.log" 2>/dev/null || true
+    '''
+  }
+}
+
+// Print the lock_timeout Liquibase will actually send for a label, from the
+// generated SQL, so every build's log proves which arm it ran.
+def showLockTimeout(String label) {
+  withRds("""
+    echo "ARM: \$ARM   LOCK_TIMEOUT parameter: \$LB_LOCK_TIMEOUT   changelog: \$LB_CHANGELOG"
+    sql_line="\$(scripts/liquibase.sh update-sql --label-filter=${label} 2>/dev/null | grep -m1 -i 'SET lock_timeout' || true)"
+    if [ -n "\$sql_line" ]; then echo "${label} will run: \$sql_line"; else echo "WARNING: SET lock_timeout not found in the generated SQL"; fi
+  """)
+}
+
 // Roll both app instances into a new schema mode (only when probes are on).
 def rollApps(String mode) {
   if (params.WITH_PROBES) {
@@ -55,6 +103,7 @@ pipeline {
   agent any
 
   parameters {
+    choice(name: 'ARM', choices: ['expand-contract', 'naive'], description: 'Migration strategy: expand-contract (the phase model) or naive (rename + plain index in one release, then deploy v4)')
     string(name: 'RDS_INSTANCE', defaultValue: 'liquibase-poc', description: 'RDS instance identifier (infra/aws)')
     string(name: 'SEED_ROWS', defaultValue: '50000', description: 'Rows seeded before the phases run')
     booleanParam(name: 'WITH_PROBES', defaultValue: true, description: 'Run the app, k6 probe and lock sampler during the migration (needs a t3.medium Jenkins host)')
@@ -83,6 +132,8 @@ pipeline {
     AWS_DEFAULT_REGION = 'us-east-1'
     // Parameters are exported here explicitly: on the first build after a
     // parameter is added, Jenkins does not put it in the shell environment.
+    ARM                = "${params.ARM ?: 'expand-contract'}"
+    LB_CHANGELOG       = "${(params.ARM ?: 'expand-contract') == 'naive' ? 'db.changelog-naive.yaml' : 'db.changelog-master.yaml'}"   // read by scripts/liquibase.sh
     RDS_INSTANCE       = "${params.RDS_INSTANCE ?: 'liquibase-poc'}"
     SEED_ROWS          = "${params.SEED_ROWS ?: '50000'}"
     PROBE_RATE         = "${params.PROBE_RATE ?: '20'}"
@@ -124,6 +175,7 @@ pipeline {
           {
             echo "build=$BUILD_NUMBER"
             echo "run_tag=${RUN_TAG:-}"   # Jenkins drops empty env vars, so default it
+            echo "arm=$ARM"
             echo "commit=$(git rev-parse --short HEAD)"
             echo "started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "seed_rows=$SEED_ROWS"
@@ -150,6 +202,10 @@ pipeline {
           . .venv/bin/activate
           python tools/phase-linter/phase_lint.py db/changelog/db.changelog-master.yaml
           python -m pytest -q tools/phase-linter
+          if [ "$ARM" = naive ]; then
+            echo "--- the naive arm's changelog, which the phase model rejects (expected):"
+            python tools/phase-linter/phase_lint.py "db/changelog/$LB_CHANGELOG" || true
+          fi
         '''
       }
     }
@@ -207,42 +263,36 @@ pipeline {
       }
     }
 
-    stage('Expand (and prove rollback)') {
+    // ---- Naive arm (A0): one release, then deploy v4 ----
+    stage('Naive release, then deploy v4') {
+      when { expression { naiveArm() } }
       steps {
-        // Show the lock timeout Liquibase will actually send, from the generated SQL,
-        // so every build's log proves which arm (timeout or no timeout) it ran.
+        showLockTimeout('naive')
+        startReader()
+        // The rename and the plain index, applied while v1 serves traffic.
+        mark('release', 'start')
+        withRds('scripts/deploy-phase.sh naive "$BUILD_NUMBER"')
+        mark('release', 'end')
+        stopReader()
+        // v1 instances query customer_name, which no longer exists, until replaced.
+        rollApps('NEW_ONLY')
         withRds('''
-          echo "LOCK_TIMEOUT parameter: $LB_LOCK_TIMEOUT"
-          sql_line="$(scripts/liquibase.sh update-sql --label-filter=expand 2>/dev/null | grep -m1 -i 'SET lock_timeout' || true)"
-          if [ -n "$sql_line" ]; then echo "expand will run: $sql_line"; else echo "WARNING: SET lock_timeout not found in the generated SQL"; fi
+          python experiments/verify_integrity.py --after-contract
+          scripts/liquibase.sh history
         ''')
-        script {
-          if (params.INJECT_LONG_READER) {
-            withRds('''
-              JENKINS_NODE_COOKIE=dontKillMe nohup python experiments/long_reader.py \
-                --hold-after-block-s "$READER_HOLD_S" --out "$RESULTS/long_reader.txt" \
-                > "$RESULTS/long_reader.log" 2>&1 &
-              echo $! > "$RESULTS/long_reader.pid"
-              sleep 1
-              echo "long reader holding customer until the DDL queues behind it, then $READER_HOLD_S s more"
-            ''')
-          }
-        }
+      }
+    }
+
+    // ---- Expand/contract arm ----
+    stage('Expand (and prove rollback)') {
+      when { expression { !naiveArm() } }
+      steps {
+        showLockTimeout('expand')
+        startReader()
         mark('expand', 'start')
         withRds('scripts/deploy-phase.sh expand "$BUILD_NUMBER"')
         mark('expand', 'end')
-        script {
-          if (params.INJECT_LONG_READER) {
-            // The reader must not still hold the table when the rollback DDL runs.
-            sh '''#!/bin/bash
-              pid="$(cat "$RESULTS/long_reader.pid" 2>/dev/null || true)"
-              if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-                echo "long reader still running after expand; stopping it"; kill "$pid" || true; sleep 1
-              fi
-              cat "$RESULTS/long_reader.txt" 2>/dev/null || cat "$RESULTS/long_reader.log" 2>/dev/null || true
-            '''
-          }
-        }
+        stopReader()
 
         // Reversibility proof, while app v1 (which never touches full_name) serves traffic.
         mark('rollback', 'start')
@@ -257,6 +307,7 @@ pipeline {
     }
 
     stage('Migrate gate refuses before backfill') {
+      when { expression { !naiveArm() } }
       steps {
         withRds('''
           if scripts/deploy-phase.sh migrate "$BUILD_NUMBER-early"; then
@@ -268,6 +319,7 @@ pipeline {
     }
 
     stage('Backfill + migrate') {
+      when { expression { !naiveArm() } }
       steps {
         mark('backfill', 'start')
         withRds('python experiments/backfill.py --batch 5000 --sleep-ms 0 --out "$RESULTS/backfill.csv"')
@@ -282,6 +334,7 @@ pipeline {
     }
 
     stage('Harden + switch reads') {
+      when { expression { !naiveArm() } }
       steps {
         mark('harden', 'start')
         withRds('scripts/deploy-phase.sh harden "$BUILD_NUMBER"')
@@ -292,7 +345,7 @@ pipeline {
     }
 
     stage('Approve contract') {
-      when { expression { params.APPROVE_CONTRACT } }
+      when { expression { params.APPROVE_CONTRACT && !naiveArm() } }
       steps {
         mark('approval-wait', 'start')
         timeout(time: 30, unit: 'MINUTES') {
@@ -304,6 +357,7 @@ pipeline {
     }
 
     stage('Contract') {
+      when { expression { !naiveArm() } }
       steps {
         mark('contract', 'start')
         withRds('''

@@ -514,6 +514,8 @@ Tick **INJECT_LONG_READER** to hold a read transaction on `customer` while EXPAN
 
 **WARMUP_S** (default 60) runs traffic before measurement starts, reported as the `warmup` phase; leave it out of comparisons. **STEADY_S** (default 20) is the measured `steady-v1` reference window. **DRAIN_S** (default 3) is how long each app instance is taken out of nginx before it is stopped during a roll, so in-flight requests finish and new ones go to the other instance.
 
+**ARM** picks the migration strategy. `expand-contract` (the default) is the phase model. `naive` is the A0 baseline: `db/changelog/db.changelog-naive.yaml` renames the column (`renameColumn`) and adds a plain index (`createIndex`) in one release while app v1 serves traffic, then the apps are rolled straight to v4. Until both instances are replaced, v1 queries a column that no longer exists; those failures are what the phase model removes. The naive changelog uses the same `${lock_timeout}`, so `LOCK_TIMEOUT` and `INJECT_LONG_READER` work on both arms. The phase linter rejects it (the Lint stage prints the findings), which is the point. In the naive arm's results the schema change is the `release` phase, followed by `roll-NEW_ONLY`.
+
 Each build also records `jenkins_instance_type` and `rds_instance_class` in `run-params.txt` (burstable `t*` classes are a threat to validity to report), and `status.txt` with the build result.
 
 **LOCK_TIMEOUT** sets the PostgreSQL `lock_timeout` sent before every DDL. The default `2s` is the lock-safe design. `0` disables it: this is the **counterfactual** for RQ1. Run it together with **INJECT_LONG_READER**, and the expand DDL waits behind the reader for the whole `READER_HOLD_S` while application queries queue behind the DDL. Before expand, the log prints the `SET lock_timeout` line Liquibase will actually send, and every build archives its settings in `run-params.txt`. The timeout is a changelog parameter (`${lock_timeout}`, default in `db/changelog/db.changelog-master.yaml`); outside Jenkins, set `LB_LOCK_TIMEOUT=0` before `scripts/deploy-phase.sh`.
@@ -535,15 +537,18 @@ A campaign runs the RDS job many times over a randomised, replicated plan and co
 
 1. **Register the new parameters.** After pulling this version, build the RDS job (your `Jenkinsfile.rds` job) once by hand. Until it has run once, Jenkins ignores parameters it does not know.
 2. **Create the driver job.** New Item → name `Campaign` → **Pipeline** → Pipeline script from SCM, same repository and branch, Script Path `pipelines/Jenkinsfile.matrix`.
-3. **Plan first.** Build with Parameters, tick **PLAN_ONLY**. The log prints the run order. Defaults: `LOCK_TIMEOUTS=2s,0`, `READER_HOLDS=0,15`, `PROBE_RATES=20`, `REPLICATES=3`, so 4 cells × 3 = 12 runs.
+3. **Plan first.** Build with Parameters, tick **PLAN_ONLY**. The log prints the run order. Defaults: `ARMS=expand-contract`, `LOCK_TIMEOUTS=2s,0`, `READER_HOLDS=0,15`, `PROBE_RATES=20`, `REPLICATES=3`, so 4 cells × 3 = 12 runs. Set `ARMS=expand-contract,naive` (and a new `CAMPAIGN` name) to compare the arms: 8 cells × 3 = 24 runs.
 4. **Run it.** Build again without PLAN_ONLY. Each run is one downstream build (about 6–7 minutes with the 60 s warm-up), one at a time, with contract approval off. A failed run is recorded and the campaign goes on.
 5. **Read the results.** The **Collect** stage prints the median expand-phase results per cell and archives `results/campaign-<CAMPAIGN>/runs.csv` (one row per run) and `phases.csv` (one row per run per phase).
 6. **Analyse** on your machine (needs pandas and scipy, from `experiments/requirements.txt`):
    ```bash
-   python analysis/analyze.py runs.csv --metric expand_failed_requests --by reader_hold_s probe_rate
-   python analysis/analyze.py runs.csv --metric expand_blocked_session_s --by reader_hold_s probe_rate
+   python analysis/analyze.py runs.csv --group lock_timeout --metric expand_failed_requests --by reader_hold_s probe_rate
+   python analysis/analyze.py runs.csv --group lock_timeout --metric expand_blocked_session_s --by reader_hold_s probe_rate
    ```
-   The `arm` column is the lock-timeout setting, so this compares lock timeouts within each contention level.
+   With one arm, `--group lock_timeout` compares lock timeouts within each contention level. With both arms, compare them on the whole-run columns, because the naive arm has no expand phase:
+   ```bash
+   python analysis/analyze.py runs.csv --metric total_failed_requests --by lock_timeout reader_hold_s probe_rate
+   ```
 
 **Resuming.** Results are kept on the controller in `$JENKINS_HOME/experiments/<CAMPAIGN>/<run id>/`, outside the jobs' build rotation. Build the driver again with the same parameters and it skips the runs that already succeeded. Use a new `CAMPAIGN` name for a new design.
 

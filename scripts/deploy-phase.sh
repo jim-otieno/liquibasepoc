@@ -9,13 +9,13 @@
 #    the DDL gave up instead of queueing in front of user traffic.
 set -euo pipefail
 
-PHASE="${1:?usage: deploy-phase.sh <baseline|expand|migrate|migrate-inline|harden|contract> [build-id]}"
+PHASE="${1:?usage: deploy-phase.sh <baseline|expand|migrate|migrate-inline|harden|contract|naive> [build-id]}"
 BUILD="${2:-local-$(date +%Y%m%d%H%M%S)}"
 MAX_ATTEMPTS="${LB_MAX_ATTEMPTS:-5}"
 LB="$(dirname "${BASH_SOURCE[0]}")/liquibase.sh"
 
 case "$PHASE" in
-  baseline|expand|migrate|migrate-inline|harden|contract) ;;
+  baseline|expand|migrate|migrate-inline|harden|contract|naive) ;;  # naive: the A0 arm (LB_CHANGELOG=db.changelog-naive.yaml)
   *) echo "unknown phase: $PHASE" >&2; exit 2 ;;
 esac
 

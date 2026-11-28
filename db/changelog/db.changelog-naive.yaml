@@ -1,0 +1,38 @@
+# Naive arm (A0): the same two migrations as db.changelog-master.yaml, written
+# the way a team without the phase model would write them, in ordinary
+# idiomatic Liquibase, and deployed as ONE release:
+#
+#   C3  renameColumn customer.customer_name -> full_name
+#   C6  createIndex  customer_email_ix (a plain CREATE INDEX: blocks writes while it builds)
+#
+# The pipeline applies it while application v1 is serving traffic, then rolls
+# the instances to v4 (NEW_ONLY), as an "apply migrations, then deploy" release
+# does. Between the rename and the last restart, v1 instances query a column
+# that no longer exists: that is the compatibility failure the phase model removes.
+#
+# Lock safety is kept as a separate factor: every changeset still sets
+# lock_timeout from the same parameter, so the experiment can cross
+# arm (naive / expand-contract) with lock timeout (2s / 0).
+#
+# The phase linter rejects this changelog (breaking-change, locking-ddl,
+# phase-label); that rejection is the point of the comparison.
+#
+# The changesets are in releases/naive/release.yaml.
+#
+#   LB_CHANGELOG=db.changelog-naive.yaml scripts/deploy-phase.sh naive
+databaseChangeLog:
+  - property:
+      name: lock_timeout
+      value: 2s
+      global: true
+  - property:
+      name: ddl_lock_timeout
+      value: "2"
+      global: true
+
+  - include:
+      file: releases/1.0-baseline/changelog.yaml
+      relativeToChangelogFile: true
+  - include:
+      file: releases/naive/release.yaml
+      relativeToChangelogFile: true

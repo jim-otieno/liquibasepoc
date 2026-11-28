@@ -4,6 +4,7 @@
 A campaign is a randomised, replicated plan over the factors the RDS pipeline
 (pipelines/Jenkinsfile.rds) can vary today:
 
+    arm             migration strategy: expand-contract (the phase model) or naive (A0)
     lock_timeout    PostgreSQL lock_timeout for every DDL ('2s', '500ms', '0' = none)
     reader_hold_s   contention: seconds a long reader holds after the expand DDL
                     queues behind it (0 = no reader)
@@ -13,7 +14,7 @@ Each run gets an id (c0001, ...) that is stable for a given plan, so a stopped
 campaign can be restarted and skips the runs that already succeeded.
 
     # write the plan (what Jenkinsfile.matrix does first)
-    python experiments/campaign.py plan --lock-timeouts 2s,0 --reader-holds 0,15 \\
+    python experiments/campaign.py plan --arms expand-contract,naive --lock-timeouts 2s,0 --reader-holds 0,15 \\
         --probe-rates 20 --replicates 3 --out plan.csv [--done-dir <campaign dir>]
 
     # one table of every run, ready for analysis/analyze.py
@@ -23,10 +24,13 @@ collect reads <campaign dir>/<run id>/{run-params.txt,status.txt,summary.csv}
 and writes:
     runs.csv     one row per run: settings, status, and the expand-phase and
                  whole-run measures (expand_failed_requests, total_p99_ms, ...).
-                 Its 'arm' column is the lock-timeout setting, so
-                   python analysis/analyze.py runs.csv --metric expand_failed_requests \\
-                       --by reader_hold_s probe_rate
-                 compares lock timeouts within each contention level.
+                 'arm' is the strategy, 'treatment' is arm + lock timeout. Compare
+                 arms on the total_* columns (the naive arm has no expand phase;
+                 its schema change is the 'release' phase):
+                   python analysis/analyze.py runs.csv --metric total_failed_requests \\
+                       --by lock_timeout reader_hold_s probe_rate
+                 and lock timeouts within each arm with --group lock_timeout
+                 --by arm reader_hold_s probe_rate.
     phases.csv   one row per run per phase, with the run's settings.
 
 Only the Python standard library is used, so it runs on the Jenkins host as is.
@@ -40,8 +44,8 @@ import random
 import sys
 from pathlib import Path
 
-PLAN_FIELDS = ["run_id", "cell", "lock_timeout", "reader_hold_s", "probe_rate", "replicate"]
-SETTINGS = ["run_tag", "build", "commit", "started_utc", "seed_rows", "probe_rate", "reader_hold_s",
+PLAN_FIELDS = ["run_id", "cell", "arm", "lock_timeout", "reader_hold_s", "probe_rate", "replicate"]
+SETTINGS = ["run_tag", "build", "arm", "commit", "started_utc", "seed_rows", "probe_rate", "reader_hold_s",
             "lock_timeout", "warmup_s", "steady_s", "drain_s", "jenkins_instance_type", "rds_instance_class"]
 MEASURES = ["seconds", "blocked_session_s", "max_lock_wait_s", "requests", "failed_requests",
             "availability_pct", "p95_ms", "p99_ms"]
@@ -52,13 +56,14 @@ def csv_list(text: str) -> list[str]:
     return [v.strip() for v in text.split(",") if v.strip()]
 
 
-def build_plan(lock_timeouts, reader_holds, probe_rates, replicates: int, seed: int) -> list[dict]:
-    cells = list(itertools.product(lock_timeouts, reader_holds, probe_rates))
+def build_plan(arms, lock_timeouts, reader_holds, probe_rates, replicates: int, seed: int) -> list[dict]:
+    cells = list(itertools.product(arms, lock_timeouts, reader_holds, probe_rates))
     plan = []
-    for lt, hold, rate in cells:
-        cell = f"lt={lt}|hold={hold}|rate={rate}"
+    for arm, lt, hold, rate in cells:
+        # A single-arm plan keeps the pilot's cell names, so its campaign can still resume.
+        cell = (f"{arm}|" if len(arms) > 1 else "") + f"lt={lt}|hold={hold}|rate={rate}"
         for r in range(1, replicates + 1):
-            plan.append({"cell": cell, "lock_timeout": lt, "reader_hold_s": hold,
+            plan.append({"cell": cell, "arm": arm, "lock_timeout": lt, "reader_hold_s": hold,
                          "probe_rate": rate, "replicate": r})
     # Ids follow the sorted design, so they do not depend on the shuffle;
     # the run order is randomised (internal validity: drift, warm caches, time of day).
@@ -83,7 +88,7 @@ def succeeded(run_dir: Path) -> bool:
 
 
 def cmd_plan(args) -> None:
-    plan = build_plan(csv_list(args.lock_timeouts), csv_list(args.reader_holds),
+    plan = build_plan(csv_list(args.arms), csv_list(args.lock_timeouts), csv_list(args.reader_holds),
                       csv_list(args.probe_rates), args.replicates, args.seed)
     total = len(plan)
     if args.done_dir:
@@ -106,7 +111,8 @@ def cmd_collect(args) -> None:
         base = {k: params.get(k, "") for k in SETTINGS}
         base["run_tag"] = base["run_tag"] or run_dir.name
         base["status"] = status.get("result", "UNKNOWN")
-        base["arm"] = f"lock_timeout={base['lock_timeout']}"
+        base["arm"] = base["arm"] or "expand-contract"   # runs before the arm factor existed
+        base["treatment"] = f"{base['arm']}|lock_timeout={base['lock_timeout']}"
         for k in READER:
             base[f"reader_{k}"] = reader.get(k, "")
         row = dict(base)
@@ -117,7 +123,8 @@ def cmd_collect(args) -> None:
                 for p in csv.DictReader(fh):
                     phases[p["phase"]] = p
                     phase_rows.append({**base, "phase": p["phase"], **{m: p.get(m, "") for m in MEASURES}})
-        for prefix, phase in (("expand", "expand"), ("steady", "steady-v1"), ("total", "total")):
+        for prefix, phase in (("expand", "expand"), ("release", "release"),
+                              ("steady", "steady-v1"), ("total", "total")):
             for m in MEASURES:
                 row[f"{prefix}_{m}"] = phases.get(phase, {}).get(m, "")
         run_rows.append(row)
@@ -142,7 +149,7 @@ def cmd_collect(args) -> None:
     # Per-cell overview of the expand phase (medians), for a first look in the build log.
     cells: dict[tuple, list[dict]] = {}
     for r in ok:
-        cells.setdefault((r["lock_timeout"], r["reader_hold_s"], r["probe_rate"]), []).append(r)
+        cells.setdefault((r["arm"], r["lock_timeout"], r["reader_hold_s"], r["probe_rate"]), []).append(r)
 
     def median(rows, key):
         vals = sorted(float(r[key]) for r in rows if r[key] not in ("", None))
@@ -151,18 +158,20 @@ def cmd_collect(args) -> None:
         mid = len(vals) // 2
         return round(vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2, 2)
 
-    print(f"\n{'lock_timeout':<13}{'hold_s':>7}{'rate':>6}{'n':>4}{'failed':>8}{'blocked_s':>11}"
-          f"{'max_wait':>10}{'p99_ms':>9}   (expand phase, medians)")
-    for (lt, hold, rate), rows in sorted(cells.items()):
-        print(f"{lt:<13}{hold:>7}{rate:>6}{len(rows):>4}{median(rows, 'expand_failed_requests'):>8}"
-              f"{median(rows, 'expand_blocked_session_s'):>11}{median(rows, 'expand_max_lock_wait_s'):>10}"
-              f"{median(rows, 'expand_p99_ms'):>9}")
+    print(f"\n{'arm':<17}{'lock_timeout':<13}{'hold_s':>7}{'rate':>6}{'n':>4}{'failed':>8}{'avail%':>9}"
+          f"{'blocked_s':>11}{'max_wait':>10}{'p99_ms':>9}   (whole run, medians)")
+    for (arm, lt, hold, rate), rows in sorted(cells.items()):
+        print(f"{arm:<17}{lt:<13}{hold:>7}{rate:>6}{len(rows):>4}{median(rows, 'total_failed_requests'):>8}"
+              f"{median(rows, 'total_availability_pct'):>9}"
+              f"{median(rows, 'total_blocked_session_s'):>11}{median(rows, 'total_max_lock_wait_s'):>10}"
+              f"{median(rows, 'total_p99_ms'):>9}")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("plan")
+    p.add_argument("--arms", default="expand-contract", help="expand-contract,naive")
     p.add_argument("--lock-timeouts", default="2s,0")
     p.add_argument("--reader-holds", default="0,15")
     p.add_argument("--probe-rates", default="20")

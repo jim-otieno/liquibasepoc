@@ -156,8 +156,10 @@ def lint_changeset(cs: ChangeSet, root: Path) -> list[Finding]:
     labels = cs.labels
     if len(labels) != 1 or labels[0] not in PHASES:
         add("ERROR", "phase-label", f"needs exactly one phase label from {sorted(PHASES)}; found {labels or 'none'}")
-        return f
-    phase = labels[0]
+        # Keep checking: the other rules still apply, as to any non-contract phase.
+        phase = None
+    else:
+        phase = labels[0]
     changes = cs.changes
     stmts = sql_statements(changes)
 

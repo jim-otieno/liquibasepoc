@@ -146,3 +146,9 @@ def test_missing_rollback(tmp_path):
                 - sql: {sql: "UPDATE t SET b = a WHERE b IS NULL"}
     """)
     assert "rollback" in rules(phase_lint.lint(m))
+
+
+def test_naive_changelog_is_rejected():
+    """The naive arm (A0) is the one-release rename + plain index: every unsafe rule fires."""
+    findings = phase_lint.lint(REPO / "db" / "changelog" / "db.changelog-naive.yaml")
+    assert {"phase-label", "breaking-change", "locking-ddl"} <= rules(findings)

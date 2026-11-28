@@ -8,6 +8,8 @@
 #   LB_URL, LB_USER, LB_PASSWORD
 #   LB_NETWORK      docker network to join (default: host; compose: liquibase-poc_default)
 #   LIQUIBASE_IMAGE pinned image (default below)
+#   LB_CHANGELOG    changelog under db/changelog (default db.changelog-master.yaml;
+#                   db.changelog-naive.yaml for the naive arm)
 # Lock-safety overrides (optional; defaults live in db.changelog-master.yaml):
 #   LB_LOCK_TIMEOUT      PostgreSQL lock_timeout, e.g. 2s (default) or 0 (no timeout)
 #   LB_DDL_LOCK_TIMEOUT  Oracle ddl_lock_timeout in seconds
@@ -36,6 +38,6 @@ MSYS_NO_PATHCONV=1 docker run --rm --network "$NETWORK" \
   -v "$HOST_ROOT/db/changelog:/liquibase/changelog:ro" \
   "$IMAGE" \
   --search-path=/liquibase/changelog \
-  --changelog-file=db.changelog-master.yaml \
+  --changelog-file="${LB_CHANGELOG:-db.changelog-master.yaml}" \
   --url="$LB_URL" --username="$LB_USER" --password="$LB_PASSWORD" \
   "$@"

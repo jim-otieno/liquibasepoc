@@ -1,0 +1,37 @@
+# Naive arm (A0) release: rename and plain index in one deployment.
+# Included by db/changelog/db.changelog-naive.yaml, which explains the arm.
+databaseChangeLog:
+  - changeSet:
+      id: naive-01-rename-customer-name
+      author: poc
+      labels: naive
+      changes:
+        - sql:
+            dbms: postgresql
+            sql: SET lock_timeout = '${lock_timeout}'
+        - sql:
+            dbms: oracle
+            sql: ALTER SESSION SET ddl_lock_timeout = ${ddl_lock_timeout}
+        - renameColumn:
+            tableName: customer
+            oldColumnName: customer_name
+            newColumnName: full_name
+            columnDataType: VARCHAR(200)
+
+  - changeSet:
+      id: naive-02-index-customer-email
+      author: poc
+      labels: naive
+      changes:
+        - sql:
+            dbms: postgresql
+            sql: SET lock_timeout = '${lock_timeout}'
+        - sql:
+            dbms: oracle
+            sql: ALTER SESSION SET ddl_lock_timeout = ${ddl_lock_timeout}
+        - createIndex:
+            tableName: customer
+            indexName: customer_email_ix
+            columns:
+              - column:
+                  name: email

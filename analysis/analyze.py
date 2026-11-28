@@ -48,12 +48,13 @@ def main() -> None:
     ap.add_argument("summary")
     ap.add_argument("--metric", default="blocked_session_s")
     ap.add_argument("--by", nargs="*", default=["change", "dbms"], help="analyse separately per these factors")
+    ap.add_argument("--group", default="arm", help="column whose levels are compared (default: arm)")
     args = ap.parse_args()
 
     df = pd.read_csv(args.summary)
     for keys, grp in df.groupby(args.by):
         print(f"\n=== {dict(zip(args.by, keys if isinstance(keys, tuple) else (keys,)))} | metric={args.metric}")
-        samples = {arm: g[args.metric].dropna().tolist() for arm, g in grp.groupby("arm")}
+        samples = {str(arm): g[args.metric].dropna().tolist() for arm, g in grp.groupby(args.group)}
         samples = {k: v for k, v in samples.items() if len(v) >= 2}
         if len(samples) < 2:
             print("not enough arms with data")
