@@ -16,9 +16,9 @@
 # A roll drains each instance before stopping it: nginx is reloaded with that
 # instance marked `down`, so new requests go to the other one, in-flight
 # requests get DRAIN_S seconds (default 3) to finish, and only then does the
-# instance stop. After it is healthy again it goes back into nginx. nginx runs
-# from a generated copy of infra/nginx.conf in .run/nginx/, which can be
-# rewritten while it runs.
+# instance stop. After it is healthy again it goes back into nginx. The config
+# is generated from infra/nginx.conf into .run/nginx/ and copied into the
+# container with `docker cp`, then nginx reloads it gracefully.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -71,9 +71,14 @@ write_conf() {
 
 lb_running() { [ "$(docker inspect -f '{{.State.Running}}' zdm-lb 2>/dev/null)" = true ]; }
 
+push_conf() {  # copy the generated config into the nginx container (created or running)
+  docker cp "$CONF_DIR/nginx.conf" zdm-lb:/etc/nginx/nginx.conf
+}
+
 reload_lb() {
-  docker exec zdm-lb nginx -q -t -c /etc/zdm/nginx.conf
-  docker exec zdm-lb nginx -s reload -c /etc/zdm/nginx.conf
+  push_conf
+  docker exec zdm-lb nginx -q -t
+  docker exec zdm-lb nginx -s reload
 }
 
 drain() {  # $1 = name: stop sending it new requests, let in-flight ones finish
@@ -118,8 +123,10 @@ case "${1:-}" in
     run_app app-a "$MODE"
     run_app app-b "$MODE"
     docker rm -f zdm-lb >/dev/null 2>&1 || true
-    docker run -d --name zdm-lb --network "$NET" -p "$LB_PORT:8080" \
-      -v "$ROOT/infra/nginx.conf:/etc/nginx/nginx.conf:ro" "$NGINX_IMAGE" >/dev/null
+    write_conf
+    docker create --name zdm-lb --network "$NET" -p "$LB_PORT:8080" "$NGINX_IMAGE" >/dev/null
+    push_conf
+    docker start zdm-lb >/dev/null
     ok=0
     for i in $(seq 1 30); do
       if curl -fsS "http://localhost:$LB_PORT/customers/_mode" >/dev/null 2>&1; then ok=1; break; fi
