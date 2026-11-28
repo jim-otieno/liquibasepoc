@@ -123,7 +123,7 @@ pipeline {
           reader_hold=0; [ "$INJECT_LONG_READER" = true ] && reader_hold="$READER_HOLD_S"
           {
             echo "build=$BUILD_NUMBER"
-            echo "run_tag=$RUN_TAG"
+            echo "run_tag=${RUN_TAG:-}"   # Jenkins drops empty env vars, so default it
             echo "commit=$(git rev-parse --short HEAD)"
             echo "started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "seed_rows=$SEED_ROWS"
