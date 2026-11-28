@@ -121,7 +121,10 @@ pipeline {
     }
 
     stage('Collect') {
-      when { beforeAgent true; expression { !params.PLAN_ONLY } }
+      when {
+        beforeAgent true
+        expression { !params.PLAN_ONLY }
+      }
       agent any
       steps {
         withEnv(["EXP_DIR=${expDir}", "CAMPAIGN=${params.CAMPAIGN}"]) {
