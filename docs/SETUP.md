@@ -508,9 +508,15 @@ The **Collect results** stage prints a table per phase: seconds, blocked-session
 
 Read the `roll-*` rows separately from the schema phases. Failures there come from restarting app instances, not from the database.
 
-Tick **INJECT_LONG_READER** to hold a 15-second read transaction on `customer` while EXPAND runs. The DDL then hits its 2-second lock timeout and `deploy-phase.sh` retries ("lock timeout: DDL yielded to traffic"). This is the contention scenario for RQ1. Compare `expand` in `summary.csv` with and without it.
+Tick **INJECT_LONG_READER** to hold a read transaction on `customer` while EXPAND runs. The DDL then hits its 2-second lock timeout and `deploy-phase.sh` retries ("lock timeout: DDL yielded to traffic"). This is the contention scenario for RQ1. Compare `expand` in `summary.csv` with and without it.
 
-**LOCK_TIMEOUT** sets the PostgreSQL `lock_timeout` sent before every DDL. The default `2s` is the lock-safe design. `0` disables it: this is the **counterfactual** for RQ1. Run it together with **INJECT_LONG_READER**, and the expand DDL waits the full 15 s behind the reader while application queries queue behind the DDL. Before expand, the log prints the `SET lock_timeout` line Liquibase will actually send, and every build archives its settings in `run-params.txt`. The timeout is a changelog parameter (`${lock_timeout}`, default in `db/changelog/db.changelog-master.yaml`); outside Jenkins, set `LB_LOCK_TIMEOUT=0` before `scripts/deploy-phase.sh`.
+**READER_HOLD_S** (default 15) sets how much contention the DDL meets. The reader waits until the expand DDL queues behind it, then holds for `READER_HOLD_S` seconds more. So every run meets the same contention, however long Liquibase takes to start. (Builds before this change held for a fixed 15 s from the start, and the DDL only arrived near the end of it.) `long_reader.txt` in the results records when the DDL first queued and how long the reader held.
+
+**WARMUP_S** (default 60) runs traffic before measurement starts, reported as the `warmup` phase; leave it out of comparisons. **STEADY_S** (default 20) is the measured `steady-v1` reference window. **DRAIN_S** (default 3) is how long each app instance is taken out of nginx before it is stopped during a roll, so in-flight requests finish and new ones go to the other instance.
+
+Each build also records `jenkins_instance_type` and `rds_instance_class` in `run-params.txt` (burstable `t*` classes are a threat to validity to report), and `status.txt` with the build result.
+
+**LOCK_TIMEOUT** sets the PostgreSQL `lock_timeout` sent before every DDL. The default `2s` is the lock-safe design. `0` disables it: this is the **counterfactual** for RQ1. Run it together with **INJECT_LONG_READER**, and the expand DDL waits behind the reader for the whole `READER_HOLD_S` while application queries queue behind the DDL. Before expand, the log prints the `SET lock_timeout` line Liquibase will actually send, and every build archives its settings in `run-params.txt`. The timeout is a changelog parameter (`${lock_timeout}`, default in `db/changelog/db.changelog-master.yaml`); outside Jenkins, set `LB_LOCK_TIMEOUT=0` before `scripts/deploy-phase.sh`.
 
 The first build with probes takes a few extra minutes, to build the app image and pull k6 and nginx; later builds reuse the cached images.
 
@@ -522,6 +528,26 @@ The first build with probes takes a few extra minutes, to build the app image an
 - Resizing (`-var instance_type=...`) stops and restarts the instance in place and keeps the Jenkins data. It has no Elastic IP, so **its public URL changes**: run `terraform -chdir=infra/jenkins output -raw jenkins_url` for the new one.
 - Stop paying for it: `terraform -chdir=infra/jenkins destroy`. RDS is untouched. Jenkins configuration and jobs are lost, so recreating the server means doing H2 and H3 again.
 - The UI is plain HTTP, limited to your IP. Put it behind HTTPS before opening it any wider.
+
+### H5. Run an experiment campaign
+
+A campaign runs the RDS job many times over a randomised, replicated plan and collects the results into one table. The driver is `pipelines/Jenkinsfile.matrix`; the planner and collector is `experiments/campaign.py`.
+
+1. **Register the new parameters.** After pulling this version, build the RDS job (your `Jenkinsfile.rds` job) once by hand. Until it has run once, Jenkins ignores parameters it does not know.
+2. **Create the driver job.** New Item → name `Campaign` → **Pipeline** → Pipeline script from SCM, same repository and branch, Script Path `pipelines/Jenkinsfile.matrix`.
+3. **Plan first.** Build with Parameters, tick **PLAN_ONLY**. The log prints the run order. Defaults: `LOCK_TIMEOUTS=2s,0`, `READER_HOLDS=0,15`, `PROBE_RATES=20`, `REPLICATES=3`, so 4 cells × 3 = 12 runs.
+4. **Run it.** Build again without PLAN_ONLY. Each run is one downstream build (about 6–7 minutes with the 60 s warm-up), one at a time, with contract approval off. A failed run is recorded and the campaign goes on.
+5. **Read the results.** The **Collect** stage prints the median expand-phase results per cell and archives `results/campaign-<CAMPAIGN>/runs.csv` (one row per run) and `phases.csv` (one row per run per phase).
+6. **Analyse** on your machine (needs pandas and scipy, from `experiments/requirements.txt`):
+   ```bash
+   python analysis/analyze.py runs.csv --metric expand_failed_requests --by reader_hold_s probe_rate
+   python analysis/analyze.py runs.csv --metric expand_blocked_session_s --by reader_hold_s probe_rate
+   ```
+   The `arm` column is the lock-timeout setting, so this compares lock timeouts within each contention level.
+
+**Resuming.** Results are kept on the controller in `$JENKINS_HOME/experiments/<CAMPAIGN>/<run id>/`, outside the jobs' build rotation. Build the driver again with the same parameters and it skips the runs that already succeeded. Use a new `CAMPAIGN` name for a new design.
+
+**Sizing a campaign.** Runs take about 6–7 minutes each. 12 runs take about 1.5 hours; the full design (for example 3 timeouts × 3 holds × 2 rates × 30 replicates = 540 runs) takes about 60 hours. Before a campaign whose results go in the paper, move to non-burstable instances (`-var instance_type=m6i.large` for Jenkins, and a non-`t` class for RDS), and record the `SEED`.
 
 ---
 

@@ -26,3 +26,6 @@ Thumbs.db
 *.tfstate
 *.tfstate.*
 tfplan
+
+# runtime files written by scripts (generated nginx config)
+.run/

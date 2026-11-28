@@ -1,0 +1,140 @@
+// Experiment campaign driver (Jenkins declarative).
+//
+// Runs the RDS pipeline (pipelines/Jenkinsfile.rds, job TARGET_JOB) once per
+// run of a randomised, replicated plan, then collects every run into one table.
+//
+//   Plan     experiments/campaign.py plan: factors x replicates, shuffled with SEED.
+//            Runs that already succeeded in this CAMPAIGN are skipped, so a
+//            stopped campaign is resumed by building this job again with the
+//            same parameters.
+//   Run      one downstream build per run, one at a time, contract approval off.
+//            A failed run is recorded and the campaign goes on.
+//   Collect  experiments/campaign.py collect -> runs.csv + phases.csv, archived.
+//
+// Results live on the controller in $JENKINS_HOME/experiments/<CAMPAIGN>/<run id>/
+// (each downstream build copies its results there), so they survive the
+// downstream job's build rotation.
+//
+// The driver holds no executor while it waits (agent none), so a controller
+// with a single executor can still run the downstream builds.
+//
+// Before the first campaign: build TARGET_JOB once by hand after pulling this
+// commit, so Jenkins knows its new parameters (READER_HOLD_S, WARMUP_S, ...).
+
+// Script-wide (no def), so every stage sees them.
+runs = []      // the plan rows still to run, filled by the Plan stage
+expDir = ''
+
+// Parameters passed explicitly: on a job's first build Jenkins does not put
+// newly added parameters into the shell environment.
+def planEnv() {
+  return ["LOCK_TIMEOUTS=${params.LOCK_TIMEOUTS}", "READER_HOLDS=${params.READER_HOLDS}",
+          "PROBE_RATES=${params.PROBE_RATES}", "REPLICATES=${params.REPLICATES}", "SEED=${params.SEED}"]
+}
+
+pipeline {
+  agent none
+
+  parameters {
+    string(name: 'TARGET_JOB', defaultValue: 'Test', description: 'The Jenkins job that runs pipelines/Jenkinsfile.rds')
+    string(name: 'CAMPAIGN', defaultValue: 'pilot-campaign-1', description: 'Campaign name: results go to $JENKINS_HOME/experiments/<CAMPAIGN>/. Reuse it to resume')
+    string(name: 'LOCK_TIMEOUTS', defaultValue: '2s,0', description: "Factor: lock_timeout levels, comma-separated ('2s', '500ms', '0' = none)")
+    string(name: 'READER_HOLDS', defaultValue: '0,15', description: 'Factor: seconds the long reader holds after the DDL queues behind it; 0 = no reader')
+    string(name: 'PROBE_RATES', defaultValue: '20', description: 'Factor: k6 requests per second')
+    string(name: 'REPLICATES', defaultValue: '3', description: 'Runs per cell (the full study uses 30)')
+    string(name: 'SEED', defaultValue: '20261128', description: 'Shuffle seed for the run order (record it in the paper)')
+    string(name: 'SEED_ROWS', defaultValue: '50000', description: 'Rows seeded before each run')
+    string(name: 'WARMUP_S', defaultValue: '60', description: 'Warm-up seconds before measurement, per run')
+    string(name: 'RDS_INSTANCE', defaultValue: 'liquibase-poc', description: 'RDS instance identifier')
+    booleanParam(name: 'PLAN_ONLY', defaultValue: false, description: 'Write and print the plan, run nothing')
+  }
+
+  options {
+    timestamps()
+    disableConcurrentBuilds()
+    timeout(time: 72, unit: 'HOURS')
+    buildDiscarder(logRotator(numToKeepStr: '20'))
+  }
+
+  stages {
+    stage('Plan') {
+      agent any
+      steps {
+        script {
+          expDir = "${env.JENKINS_HOME}/experiments/${params.CAMPAIGN}".toString()
+          withEnv(["EXP_DIR=${expDir}"] + planEnv()) {
+            sh '''#!/bin/bash
+              set -euo pipefail
+              mkdir -p "$EXP_DIR"
+              python3.11 experiments/campaign.py plan \
+                --lock-timeouts "$LOCK_TIMEOUTS" --reader-holds "$READER_HOLDS" \
+                --probe-rates "$PROBE_RATES" --replicates "$REPLICATES" --seed "$SEED" \
+                --done-dir "$EXP_DIR" --out plan-todo.csv
+              # The full plan (all runs, for the record) beside the results.
+              python3.11 experiments/campaign.py plan \
+                --lock-timeouts "$LOCK_TIMEOUTS" --reader-holds "$READER_HOLDS" \
+                --probe-rates "$PROBE_RATES" --replicates "$REPLICATES" --seed "$SEED" \
+                --out "$EXP_DIR/plan.csv" >/dev/null
+              column -s, -t < plan-todo.csv || cat plan-todo.csv
+            '''
+          }
+          def lines = readFile('plan-todo.csv').trim().split('\n')
+          def header = lines[0].trim().split(',')
+          for (int i = 1; i < lines.length; i++) {
+            def cols = lines[i].trim().split(',')
+            def row = [:]
+            for (int j = 0; j < header.length; j++) { row[header[j]] = cols[j] }
+            runs << row
+          }
+          echo "${runs.size()} runs to go in campaign ${params.CAMPAIGN}"
+        }
+      }
+    }
+
+    stage('Run') {
+      when { expression { !params.PLAN_ONLY } }
+      steps {
+        script {
+          int n = 0
+          for (row in runs) {
+            n++
+            def hold = row.reader_hold_s
+            echo "[${n}/${runs.size()}] ${row.run_id}: ${row.cell} (replicate ${row.replicate})"
+            def b = build(job: params.TARGET_JOB, wait: true, propagate: false, parameters: [
+              string(name: 'RDS_INSTANCE', value: params.RDS_INSTANCE),
+              string(name: 'SEED_ROWS', value: params.SEED_ROWS),
+              booleanParam(name: 'WITH_PROBES', value: true),
+              string(name: 'PROBE_RATE', value: row.probe_rate),
+              booleanParam(name: 'INJECT_LONG_READER', value: hold != '0'),
+              string(name: 'READER_HOLD_S', value: hold),
+              string(name: 'LOCK_TIMEOUT', value: row.lock_timeout),
+              string(name: 'WARMUP_S', value: params.WARMUP_S),
+              booleanParam(name: 'APPROVE_CONTRACT', value: false),
+              booleanParam(name: 'KEEP_DATABASE', value: false),
+              string(name: 'RUN_TAG', value: row.run_id),
+              string(name: 'EXPERIMENT_DIR', value: expDir)
+            ])
+            echo "${row.run_id}: build #${b.number} ${b.result}"
+          }
+        }
+      }
+    }
+
+    stage('Collect') {
+      when { expression { !params.PLAN_ONLY } }
+      agent any
+      steps {
+        withEnv(["EXP_DIR=${expDir}", "CAMPAIGN=${params.CAMPAIGN}"]) {
+          sh '''#!/bin/bash
+            set -euo pipefail
+            out="results/campaign-$CAMPAIGN"
+            rm -rf "$out" && mkdir -p "$out"
+            python3.11 experiments/campaign.py collect "$EXP_DIR" --out "$out/runs.csv"
+            cp "$EXP_DIR/plan.csv" "$out/plan.csv"
+          '''
+        }
+        archiveArtifacts allowEmptyArchive: true, artifacts: "results/campaign-${params.CAMPAIGN}/**"
+      }
+    }
+  }
+}

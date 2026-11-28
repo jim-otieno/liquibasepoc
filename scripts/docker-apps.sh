@@ -12,6 +12,13 @@
 # across rolling restarts. The RDS hostname is pinned to the address the host
 # resolves (its private VPC address), because containers may otherwise resolve
 # the public one.
+#
+# A roll drains each instance before stopping it: nginx is reloaded with that
+# instance marked `down`, so new requests go to the other one, in-flight
+# requests get DRAIN_S seconds (default 3) to finish, and only then does the
+# instance stop. After it is healthy again it goes back into nginx. nginx runs
+# from a generated copy of infra/nginx.conf in .run/nginx/, which can be
+# rewritten while it runs.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,6 +27,8 @@ NET="zdm-net"
 SUBNET="172.28.0.0/24"
 LB_PORT="${LB_PORT:-8090}"           # Jenkins itself listens on 8080
 NGINX_IMAGE="nginx:1.27-alpine"
+DRAIN_S="${DRAIN_S:-3}"
+CONF_DIR="$ROOT/.run/nginx"
 
 declare -A IP=([app-a]=172.28.0.11 [app-b]=172.28.0.12)
 declare -A PORT=([app-a]=8081 [app-b]=8082)
@@ -43,6 +52,40 @@ wait_healthy() {  # $1 = host port
   echo "instance on port $1 did not become healthy; last logs:" >&2
   docker logs --tail 40 "$([ "$1" = 8081 ] && echo app-a || echo app-b)" >&2 || true
   return 1
+}
+
+# Write the nginx config from infra/nginx.conf, with fixed IPs instead of names
+# (a stopped container's name no longer resolves, which would fail a reload),
+# and the instance named in $1, if any, marked down.
+write_conf() {
+  local down="${1:-}" a="" b=""
+  [ "$down" = app-a ] && a=" down"
+  [ "$down" = app-b ] && b=" down"
+  mkdir -p "$CONF_DIR"
+  sed -E \
+    -e "s#server app-a:8080([^;]*);#server ${IP[app-a]}:8080\1${a};#" \
+    -e "s#server app-b:8080([^;]*);#server ${IP[app-b]}:8080\1${b};#" \
+    "$ROOT/infra/nginx.conf" > "$CONF_DIR/nginx.conf.tmp"
+  mv "$CONF_DIR/nginx.conf.tmp" "$CONF_DIR/nginx.conf"
+}
+
+lb_running() { [ "$(docker inspect -f '{{.State.Running}}' zdm-lb 2>/dev/null)" = true ]; }
+
+reload_lb() {
+  docker exec zdm-lb nginx -q -t -c /etc/zdm/nginx.conf
+  docker exec zdm-lb nginx -s reload -c /etc/zdm/nginx.conf
+}
+
+drain() {  # $1 = name: stop sending it new requests, let in-flight ones finish
+  lb_running || return 0
+  write_conf "$1"; reload_lb
+  sleep "$DRAIN_S"
+  echo "   $1 drained from nginx (${DRAIN_S} s)"
+}
+
+undrain() {
+  lb_running || return 0
+  write_conf; reload_lb
 }
 
 run_app() {  # $1 = name, $2 = mode
@@ -95,9 +138,12 @@ case "${1:-}" in
   roll)
     need_db
     MODE="${2:?mode}"
-    echo "== rolling app-a, then app-b, into $MODE"
-    run_app app-a "$MODE"
-    run_app app-b "$MODE"
+    echo "== rolling app-a, then app-b, into $MODE (draining each first)"
+    for name in app-a app-b; do
+      drain "$name"
+      run_app "$name" "$MODE"
+      undrain
+    done
     ;;
   down)
     docker rm -f app-a app-b zdm-lb >/dev/null 2>&1 || true
@@ -105,5 +151,5 @@ case "${1:-}" in
     echo "== apps removed"
     ;;
   *)
-    sed -n '2,13p' "$0"; exit 2 ;;
+    sed -n '2,8p' "$0"; exit 2 ;;
 esac

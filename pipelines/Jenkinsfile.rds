@@ -16,7 +16,13 @@
 //   - phase boundaries (scripts/mark.sh), so results are attributed per phase
 // and archives results/<build>/ (summary.csv, locks.csv, k6.csv, phases.csv).
 // INJECT_LONG_READER holds a long read transaction while EXPAND runs: the
-// lock-safety retry then has something to do.
+// lock-safety retry then has something to do. The reader keeps holding for
+// READER_HOLD_S seconds after the DDL first queues behind it, so every run
+// meets the same contention, however long Liquibase takes to start.
+//
+// Experiment runs: pipelines/Jenkinsfile.matrix starts this job once per run
+// of a campaign, with RUN_TAG and EXPERIMENT_DIR set; the run then copies its
+// results to EXPERIMENT_DIR/RUN_TAG on the controller.
 //
 // Sizing: WITH_PROBES needs a t3.medium (4 GB) Jenkins host; t3.micro fits
 // the Liquibase-only run (WITH_PROBES=false).
@@ -53,10 +59,16 @@ pipeline {
     string(name: 'SEED_ROWS', defaultValue: '50000', description: 'Rows seeded before the phases run')
     booleanParam(name: 'WITH_PROBES', defaultValue: true, description: 'Run the app, k6 probe and lock sampler during the migration (needs a t3.medium Jenkins host)')
     string(name: 'PROBE_RATE', defaultValue: '20', description: 'k6 requests per second through the app')
-    booleanParam(name: 'INJECT_LONG_READER', defaultValue: false, description: 'Hold a 15 s read transaction on customer while EXPAND runs (contention scenario)')
+    booleanParam(name: 'INJECT_LONG_READER', defaultValue: false, description: 'Hold a read transaction on customer while EXPAND runs (contention scenario)')
+    string(name: 'READER_HOLD_S', defaultValue: '15', description: 'With INJECT_LONG_READER: seconds the reader keeps holding after the expand DDL first queues behind it')
     string(name: 'LOCK_TIMEOUT', defaultValue: '2s', description: "PostgreSQL lock_timeout for every DDL. '2s' = the lock-safe design; '0' = no timeout (the counterfactual: DDL waits behind the reader and traffic queues behind it)")
+    string(name: 'WARMUP_S', defaultValue: '60', description: 'Seconds of traffic after the apps start, before measurement (JVM warm-up; reported as phase warmup)')
+    string(name: 'STEADY_S', defaultValue: '20', description: 'Seconds of the measured steady-v1 window before any schema change')
+    string(name: 'DRAIN_S', defaultValue: '3', description: 'Seconds an app instance is drained from nginx before it is stopped')
     booleanParam(name: 'APPROVE_CONTRACT', defaultValue: true, description: 'Pause for a human before the irreversible contract phase')
     booleanParam(name: 'KEEP_DATABASE', defaultValue: false, description: 'Keep the run database afterwards (for inspection; drop it yourself)')
+    string(name: 'RUN_TAG', defaultValue: '', description: 'Experiment run id (set by Jenkinsfile.matrix); recorded in run-params.txt')
+    string(name: 'EXPERIMENT_DIR', defaultValue: '', description: 'If set, copy results to EXPERIMENT_DIR/RUN_TAG on the controller (set by Jenkinsfile.matrix)')
   }
 
   options {
@@ -76,6 +88,12 @@ pipeline {
     PROBE_RATE         = "${params.PROBE_RATE ?: '20'}"
     LB_LOCK_TIMEOUT    = "${params.LOCK_TIMEOUT ?: '2s'}"   // read by scripts/liquibase.sh
     INJECT_LONG_READER = "${params.INJECT_LONG_READER ?: false}"
+    READER_HOLD_S      = "${params.READER_HOLD_S ?: '15'}"
+    WARMUP_S           = "${params.WARMUP_S ?: '60'}"
+    STEADY_S           = "${params.STEADY_S ?: '20'}"
+    DRAIN_S            = "${params.DRAIN_S ?: '3'}"            // read by scripts/docker-apps.sh
+    RUN_TAG            = "${params.RUN_TAG ?: ''}"
+    EXPERIMENT_DIR     = "${params.EXPERIMENT_DIR ?: ''}"
     RUN_DB             = "jenkins_${env.BUILD_NUMBER}"
     DB_SSLMODE         = 'require'
     RESULTS            = "results/${env.BUILD_NUMBER}"
@@ -95,9 +113,30 @@ pipeline {
           chmod +x scripts/*.sh
           rm -rf "$RESULTS" && mkdir -p "$RESULTS"
           # The settings that define this run, archived with its results.
-          printf 'build=%s\ncommit=%s\nseed_rows=%s\nprobe_rate=%s\ninject_long_reader=%s\nlock_timeout=%s\n' \
-            "$BUILD_NUMBER" "$(git rev-parse --short HEAD)" "$SEED_ROWS" "$PROBE_RATE" \
-            "$INJECT_LONG_READER" "$LB_LOCK_TIMEOUT" | tee "$RESULTS/run-params.txt"
+          # Instance classes too: burstable (t*) classes are a validity threat to report.
+          imds_token="$(curl -fsS -m 2 -X PUT http://169.254.169.254/latest/api/token \
+            -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' 2>/dev/null || true)"
+          jenkins_type="$(curl -fsS -m 2 -H "X-aws-ec2-metadata-token: $imds_token" \
+            http://169.254.169.254/latest/meta-data/instance-type 2>/dev/null || echo unknown)"
+          rds_class="$(aws rds describe-db-instances --db-instance-identifier "$RDS_INSTANCE" \
+            --query 'DBInstances[0].DBInstanceClass' --output text 2>/dev/null || echo unknown)"
+          reader_hold=0; [ "$INJECT_LONG_READER" = true ] && reader_hold="$READER_HOLD_S"
+          {
+            echo "build=$BUILD_NUMBER"
+            echo "run_tag=$RUN_TAG"
+            echo "commit=$(git rev-parse --short HEAD)"
+            echo "started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "seed_rows=$SEED_ROWS"
+            echo "probe_rate=$PROBE_RATE"
+            echo "inject_long_reader=$INJECT_LONG_READER"
+            echo "reader_hold_s=$reader_hold"
+            echo "lock_timeout=$LB_LOCK_TIMEOUT"
+            echo "warmup_s=$WARMUP_S"
+            echo "steady_s=$STEADY_S"
+            echo "drain_s=$DRAIN_S"
+            echo "jenkins_instance_type=$jenkins_type"
+            echo "rds_instance_class=$rds_class"
+          } | tee "$RESULTS/run-params.txt"
           docker version --format 'Docker {{.Server.Version}}'
           free -m | awk '/Mem:/ {print "Memory: " $2 " MB total, " $7 " MB available"}'
         '''
@@ -157,9 +196,13 @@ pipeline {
             /load/k6-availability.js >/dev/null
           echo "probes running: lock sampler (pid $(cat "$RESULTS/lock_sampler.pid")), k6 at $PROBE_RATE req/s"
         ''')
-        // Steady-state window before any schema change: the reference for every phase.
+        // Warm-up (JVM, connection pools), reported separately and excluded from
+        // the comparison, then the steady window: the reference for every phase.
+        mark('warmup', 'start')
+        sleep time: Integer.parseInt(env.WARMUP_S), unit: 'SECONDS'
+        mark('warmup', 'end')
         mark('steady-v1', 'start')
-        sleep time: 20, unit: 'SECONDS'
+        sleep time: Integer.parseInt(env.STEADY_S), unit: 'SECONDS'
         mark('steady-v1', 'end')
       }
     }
@@ -176,16 +219,30 @@ pipeline {
         script {
           if (params.INJECT_LONG_READER) {
             withRds('''
-              JENKINS_NODE_COOKIE=dontKillMe nohup python experiments/long_reader.py --hold-s 15 \
+              JENKINS_NODE_COOKIE=dontKillMe nohup python experiments/long_reader.py \
+                --hold-after-block-s "$READER_HOLD_S" --out "$RESULTS/long_reader.txt" \
                 > "$RESULTS/long_reader.log" 2>&1 &
+              echo $! > "$RESULTS/long_reader.pid"
               sleep 1
-              echo "long reader holding a read transaction on customer for 15 s"
+              echo "long reader holding customer until the DDL queues behind it, then $READER_HOLD_S s more"
             ''')
           }
         }
         mark('expand', 'start')
         withRds('scripts/deploy-phase.sh expand "$BUILD_NUMBER"')
         mark('expand', 'end')
+        script {
+          if (params.INJECT_LONG_READER) {
+            // The reader must not still hold the table when the rollback DDL runs.
+            sh '''#!/bin/bash
+              pid="$(cat "$RESULTS/long_reader.pid" 2>/dev/null || true)"
+              if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                echo "long reader still running after expand; stopping it"; kill "$pid" || true; sleep 1
+              fi
+              cat "$RESULTS/long_reader.txt" 2>/dev/null || cat "$RESULTS/long_reader.log" 2>/dev/null || true
+            '''
+          }
+        }
 
         // Reversibility proof, while app v1 (which never touches full_name) serves traffic.
         mark('rollback', 'start')
@@ -287,8 +344,18 @@ pipeline {
         sh '''#!/bin/bash
           docker rm -f zdm-k6 >/dev/null 2>&1 || true
           [ -f "$RESULTS/lock_sampler.pid" ] && kill "$(cat "$RESULTS/lock_sampler.pid")" 2>/dev/null || true
+          [ -f "$RESULTS/long_reader.pid" ] && kill "$(cat "$RESULTS/long_reader.pid")" 2>/dev/null || true
           scripts/docker-apps.sh down || true
         '''
+        writeFile file: "${env.RESULTS}/status.txt", text: "result=${currentBuild.currentResult}\nbuild=${env.BUILD_NUMBER}\n"
+        if (env.EXPERIMENT_DIR?.trim()) {
+          // Hand the run to the campaign: Jenkinsfile.matrix collects from here.
+          sh '''#!/bin/bash
+            dest="$EXPERIMENT_DIR/${RUN_TAG:-build-$BUILD_NUMBER}"
+            rm -rf "$dest" && mkdir -p "$dest" && cp -r "$RESULTS"/. "$dest"/
+            echo "results copied to $dest"
+          '''
+        }
         archiveArtifacts allowEmptyArchive: true, artifacts: "${env.RESULTS}/**"
         if (params.KEEP_DATABASE) {
           echo "Keeping database ${env.RUN_DB}. Drop it later with: DB_NAME=postgres python experiments/ci_database.py drop ${env.RUN_DB}"
