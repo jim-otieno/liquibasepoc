@@ -572,7 +572,7 @@ The pre-registered design ([PREREGISTRATION.md](PREREGISTRATION.md)): arm × loc
 
    Build again with the same parameters for each next batch; the remaining runs keep the plan's shuffled order. Six builds cover the campaign. Collect covers every run so far, so you can look at the results between batches.
 5. **Analyse** with the commands in the docstring of `analysis/analyze.py` (H1 and H2).
-6. **Size back down** afterwards: `-var instance_class=db.t3.micro` and `-var instance_type=t3.medium`, or `destroy` both stacks.
+6. **Size back down** afterwards: `terraform -chdir=infra/aws apply -var instance_class=db.t3.micro` and `terraform -chdir=infra/jenkins apply -var instance_type=t3.medium` (the defaults are now the campaign sizes, so a plain `apply` keeps them), or `destroy` both stacks. Until then the two instances cost roughly $0.25 an hour.
 
 `k6.csv` is gzipped after each run (about 3 MB instead of 30 MB at 100 req/s); `summarize_run.py` reads `k6.csv.gz` too.
 
