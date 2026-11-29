@@ -92,6 +92,23 @@ def cmd_plan(args) -> None:
                       csv_list(args.probe_rates), args.replicates, args.seed)
     total = len(plan)
     if args.done_dir:
+        # A run id only means "already done" if that run had the same settings.
+        # Otherwise the campaign directory belongs to a different design (for
+        # example the same CAMPAIGN name reused with other ARMS): refuse, rather
+        # than silently mixing designs.
+        clashes = []
+        for r in plan:
+            done = read_kv(Path(args.done_dir) / r["run_id"] / "run-params.txt")
+            if not done:
+                continue
+            had = (done.get("arm") or "expand-contract", done.get("lock_timeout"),
+                   done.get("reader_hold_s"), done.get("probe_rate"))
+            want = (r["arm"], r["lock_timeout"], str(r["reader_hold_s"]), str(r["probe_rate"]))
+            if had != want:
+                clashes.append(f"  {r['run_id']}: planned {want}, found {had}")
+        if clashes:
+            sys.exit(f"{args.done_dir} holds runs from a different plan:\n" + "\n".join(clashes[:10]) +
+                     "\nUse a new CAMPAIGN name for a new design, or the same parameters to resume.")
         plan = [r for r in plan if not succeeded(Path(args.done_dir) / r["run_id"])]
     with open(args.out, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=PLAN_FIELDS)
