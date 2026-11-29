@@ -4,7 +4,7 @@
 Inputs (all in the run's results directory):
     phases.csv   phase,event,ts_utc            written by scripts/mark.sh
     locks.csv    one row per blocked session    written by experiments/lock_sampler.py
-    k6.csv       one row per k6 metric sample   k6 --out csv=k6.csv
+    k6.csv       one row per k6 metric sample   k6 --out csv=k6.csv (or k6.csv.gz)
 
 Output: a table on stdout and summary.csv (one row per phase, plus 'total').
 
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 from datetime import datetime
 from pathlib import Path
 
@@ -59,22 +60,27 @@ def load_locks(path: Path) -> list[tuple[float, float]]:
     return out
 
 
-def load_k6(path: Path) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
-    """(time, 1/0) per probe request, and (time, ms) per HTTP request duration."""
-    avail, dur = [], []
+def load_k6(path: Path):
+    """(time, 1/0) per probe request, (time, ms) per HTTP request duration, and
+    (time, count) of iterations k6 dropped because it had no free VU."""
+    avail, dur, dropped = [], [], []
     if not path.exists():
-        return avail, dur
-    with path.open() as fh:
+        gz = path.with_name(path.name + ".gz")
+        if not gz.exists():
+            return avail, dur, dropped
+        path = gz
+    opener = gzip.open if path.suffix == ".gz" else open
+    keep = {"zdm_available": avail, "http_req_duration": dur, "dropped_iterations": dropped}
+    with opener(path, "rt", newline="") as fh:
         for row in csv.DictReader(fh):
-            name = row.get("metric_name")
-            if name not in ("zdm_available", "http_req_duration"):
+            bucket = keep.get(row.get("metric_name"))
+            if bucket is None:
                 continue
             try:
-                t, v = float(row["timestamp"]), float(row["metric_value"])
+                bucket.append((float(row["timestamp"]), float(row["metric_value"])))
             except (KeyError, ValueError):
                 continue
-            (avail if name == "zdm_available" else dur).append((t, v))
-    return avail, dur
+    return avail, dur, dropped
 
 
 def main() -> None:
@@ -86,7 +92,7 @@ def main() -> None:
 
     phases = load_phases(args.results / "phases.csv")
     locks = load_locks(args.results / "locks.csv")
-    avail, dur = load_k6(args.results / "k6.csv")
+    avail, dur, dropped = load_k6(args.results / "k6.csv")
     step = args.interval_ms / 1000
 
     rows = []
@@ -97,6 +103,7 @@ def main() -> None:
         # contains its midpoint, so no request is counted in two phases.
         av = [v for t, v in avail if t0 <= t + 0.5 < t1]
         du = [v for t, v in dur if t0 <= t + 0.5 < t1]
+        dr = sum(v for t, v in dropped if t0 <= t + 0.5 < t1)
         failed = sum(1 for v in av if v < 1)
         rows.append({
             "run_id": args.run_id,
@@ -109,6 +116,9 @@ def main() -> None:
             "availability_pct": round(100 * (len(av) - failed) / len(av), 3) if av else "",
             "p95_ms": round(percentile(du, 95), 1) if du else "",
             "p99_ms": round(percentile(du, 99), 1) if du else "",
+            # Requests k6 should have sent but could not (no free VU): must be 0,
+            # or the failure counts are too low.
+            "dropped_requests": int(dr),
         })
 
     out = args.results / "summary.csv"
@@ -118,13 +128,13 @@ def main() -> None:
             w.writeheader()
             w.writerows(rows)
 
-    hdr = f"{'phase':<16}{'sec':>7}{'blocked s':>11}{'max wait':>10}{'requests':>10}{'failed':>8}{'avail %':>9}{'p95 ms':>9}{'p99 ms':>9}"
+    hdr = f"{'phase':<16}{'sec':>7}{'blocked s':>11}{'max wait':>10}{'requests':>10}{'failed':>8}{'avail %':>9}{'p95 ms':>9}{'p99 ms':>9}{'dropped':>9}"
     print(hdr)
     print("-" * len(hdr))
     for r in rows:
         print(f"{r['phase']:<16}{r['seconds']:>7}{r['blocked_session_s']:>11}{r['max_lock_wait_s']:>10}"
               f"{r['requests']:>10}{r['failed_requests']:>8}{str(r['availability_pct']):>9}"
-              f"{str(r['p95_ms']):>9}{str(r['p99_ms']):>9}")
+              f"{str(r['p95_ms']):>9}{str(r['p99_ms']):>9}{r['dropped_requests']:>9}")
     print(f"\nwrote {out}")
 
 

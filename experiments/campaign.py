@@ -46,9 +46,10 @@ from pathlib import Path
 
 PLAN_FIELDS = ["run_id", "cell", "arm", "lock_timeout", "reader_hold_s", "probe_rate", "replicate"]
 SETTINGS = ["run_tag", "build", "arm", "commit", "started_utc", "seed_rows", "probe_rate", "reader_hold_s",
-            "lock_timeout", "warmup_s", "steady_s", "drain_s", "jenkins_instance_type", "rds_instance_class"]
+            "lock_timeout", "warmup_s", "steady_s", "drain_s", "jenkins_instance_type", "rds_instance_class",
+            "pg_version", "max_connections", "k6_max_vus"]
 MEASURES = ["seconds", "blocked_session_s", "max_lock_wait_s", "requests", "failed_requests",
-            "availability_pct", "p95_ms", "p99_ms"]
+            "availability_pct", "p95_ms", "p99_ms", "dropped_requests"]
 READER = ["mode", "blocked", "wait_before_block_s", "held_total_s"]
 
 

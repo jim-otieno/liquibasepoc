@@ -188,6 +188,8 @@ pipeline {
             echo "drain_s=$DRAIN_S"
             echo "jenkins_instance_type=$jenkins_type"
             echo "rds_instance_class=$rds_class"
+            # Same rule as load/k6-availability.js: one VU per request in flight, x4 margin.
+            echo "k6_max_vus=$(( PROBE_RATE * 4 > 200 ? PROBE_RATE * 4 : 200 ))"
           } | tee "$RESULTS/run-params.txt"
           docker version --format 'Docker {{.Server.Version}}'
           free -m | awk '/Mem:/ {print "Memory: " $2 " MB total, " $7 " MB available"}'
@@ -217,7 +219,14 @@ pipeline {
 
     stage('Create run database') {
       environment { TARGET_DB = 'postgres' }
-      steps { withRds('python experiments/ci_database.py create "$RUN_DB"') }
+      steps {
+        withRds('''
+          python experiments/ci_database.py create "$RUN_DB"
+          # Server settings that bound the experiment, recorded with the run.
+          PYTHONPATH=experiments python -c "import db; c = db.connect(); cur = c.cursor(); cur.execute('SHOW server_version'); print('pg_version=' + cur.fetchone()[0]); cur.execute('SHOW max_connections'); print('max_connections=' + cur.fetchone()[0])" \
+            | tee -a "$RESULTS/run-params.txt"
+        ''')
+      }
     }
 
     stage('Baseline + seed') {
@@ -386,6 +395,13 @@ pipeline {
           [ -f "$RESULTS/lock_sampler.pid" ] && kill "$(cat "$RESULTS/lock_sampler.pid")" 2>/dev/null || true
           sleep 2
           python experiments/summarize_run.py "$RESULTS" --run-id "jenkins-$BUILD_NUMBER" --interval-ms 100
+          # k6.csv is ~30 MB a run at 100 req/s; compressed it is ~10x smaller.
+          # summarize_run.py reads k6.csv.gz as well, so the run can be re-summarised.
+          [ -f "$RESULTS/k6.csv" ] && gzip -f "$RESULTS/k6.csv"
+          dropped="$(awk -F, 'NR==1{for(i=1;i<=NF;i++) if($i=="dropped_requests") c=i} $2=="total"{print $c}' "$RESULTS/summary.csv")"
+          if [ "${dropped:-0}" != "0" ]; then
+            echo "WARNING: k6 dropped $dropped requests (not enough VUs): failure counts for this run are too low"
+          fi
         '''
       }
     }

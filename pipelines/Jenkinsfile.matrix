@@ -18,6 +18,9 @@
 // The driver holds no executor while it waits (agent none), so a controller
 // with a single executor can still run the downstream builds.
 //
+// Long campaigns: set MAX_RUNS (for example 200, about 18 hours) and build again
+// with the same parameters for each batch; Collect always covers every run so far.
+//
 // Before the first campaign: build TARGET_JOB once by hand after pulling this
 // commit, so Jenkins knows its new parameters (READER_HOLD_S, WARMUP_S, ...).
 
@@ -47,6 +50,7 @@ pipeline {
     string(name: 'SEED_ROWS', defaultValue: '50000', description: 'Rows seeded before each run')
     string(name: 'WARMUP_S', defaultValue: '60', description: 'Warm-up seconds before measurement, per run')
     string(name: 'RDS_INSTANCE', defaultValue: 'liquibase-poc', description: 'RDS instance identifier')
+    string(name: 'MAX_RUNS', defaultValue: '0', description: 'Run at most this many of the remaining runs in this build, in plan order (0 = all). Build again with the same parameters for the next batch')
     booleanParam(name: 'PLAN_ONLY', defaultValue: false, description: 'Write and print the plan, run nothing')
   }
 
@@ -96,11 +100,17 @@ pipeline {
       when { expression { !params.PLAN_ONLY } }
       steps {
         script {
+          // Batches: the remaining runs keep the plan's shuffled order, so running
+          // them N at a time across several builds is the same randomised campaign.
+          int maxRuns = Integer.parseInt((params.MAX_RUNS ?: '0').trim())
+          int batch = (maxRuns > 0 && maxRuns < runs.size()) ? maxRuns : runs.size()
+          echo "this build runs ${batch} of the ${runs.size()} remaining runs"
           int n = 0
           for (row in runs) {
+            if (n >= batch) { break }
             n++
             def hold = row.reader_hold_s
-            echo "[${n}/${runs.size()}] ${row.run_id}: ${row.cell} (replicate ${row.replicate})"
+            echo "[${n}/${batch}] ${row.run_id}: ${row.cell} (replicate ${row.replicate})"
             def b = build(job: params.TARGET_JOB, wait: true, propagate: false, parameters: [
               string(name: 'ARM', value: row.arm),
               string(name: 'RDS_INSTANCE', value: params.RDS_INSTANCE),

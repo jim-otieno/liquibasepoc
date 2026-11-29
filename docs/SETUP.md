@@ -552,7 +552,29 @@ A campaign runs the RDS job many times over a randomised, replicated plan and co
 
 **Resuming.** Results are kept on the controller in `$JENKINS_HOME/experiments/<CAMPAIGN>/<run id>/`, outside the jobs' build rotation. Build the driver again with the same parameters and it skips the runs that already succeeded. Use a new `CAMPAIGN` name for a new design.
 
-**Sizing a campaign.** Runs take about 6–7 minutes each. 12 runs take about 1.5 hours; the full design (for example 3 timeouts × 3 holds × 2 rates × 30 replicates = 540 runs) takes about 60 hours. Before a campaign whose results go in the paper, move to non-burstable instances (`-var instance_type=m6i.large` for Jenkins, and a non-`t` class for RDS), and record the `SEED`.
+**Sizing a campaign.** Runs take about 5 minutes each (expand/contract about 6, naive about 4; a 60 s hold adds a little). The 24-run pilot took 2 hours.
+
+### H6. The main campaign (`main-1`)
+
+The pre-registered design ([PREREGISTRATION.md](PREREGISTRATION.md)): arm × lock timeout × reader hold × request rate, 30 replicates, **1,080 runs, about 95 hours**.
+
+1. **Resize to non-burstable instances** (CPU credits run out over a multi-day campaign):
+   ```bash
+   terraform -chdir=infra/aws apply -var instance_class=db.m6g.large
+   terraform -chdir=infra/jenkins apply -var instance_type=m6i.large
+   ```
+   The Jenkins URL changes (no Elastic IP): `terraform -chdir=infra/jenkins output -raw jenkins_url`, then update Manage Jenkins → System → Jenkins URL.
+2. **Shakedown:** one Test build at each new level: `LOCK_TIMEOUT=500ms`; `INJECT_LONG_READER` with `READER_HOLD_S=60`; `PROBE_RATE=100`. In each, the Collect results table must show `dropped` = 0 (k6 sent every request). A `WARNING: k6 dropped` line means the run undercounts failures.
+3. **Pre-register** on OSF with the text in `docs/PREREGISTRATION.md`; fill in the commit hash and `SEED` first.
+4. **Run it in batches.** Build Campaign with:
+   - `CAMPAIGN=main-1`, `ARMS=expand-contract,naive`, `LOCK_TIMEOUTS=0,500ms,2s`, `READER_HOLDS=0,15,60`, `PROBE_RATES=20,100`, `REPLICATES=30`, `SEED=<as registered>`
+   - `MAX_RUNS=200` (about 18 hours)
+
+   Build again with the same parameters for each next batch; the remaining runs keep the plan's shuffled order. Six builds cover the campaign. Collect covers every run so far, so you can look at the results between batches.
+5. **Analyse** with the commands in the docstring of `analysis/analyze.py` (H1 and H2).
+6. **Size back down** afterwards: `-var instance_class=db.t3.micro` and `-var instance_type=t3.medium`, or `destroy` both stacks.
+
+`k6.csv` is gzipped after each run (about 3 MB instead of 30 MB at 100 req/s); `summarize_run.py` reads `k6.csv.gz` too.
 
 ---
 

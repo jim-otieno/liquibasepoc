@@ -11,6 +11,11 @@ const BASE = __ENV.BASE_URL || 'http://localhost:8080';
 const RATE = Number(__ENV.RATE || 10);            // requests per second
 const DURATION = __ENV.DURATION || '5m';
 const MAX_ID = Number(__ENV.MAX_ID || 1000);      // ids known to exist after seeding
+// Constant arrival rate needs one VU per request in flight. With requests queued
+// up to the 2 s timeout, that is about RATE x 2; x 4 leaves margin. Too few VUs
+// and k6 drops iterations instead of sending them (counted as dropped_iterations,
+// which summarize_run.py reports, so a shortfall is visible).
+const MAX_VUS = Number(__ENV.MAX_VUS || Math.max(200, RATE * 4));
 
 export const unavailable = new Counter('zdm_unavailable_requests');
 export const availability = new Rate('zdm_available');
@@ -22,8 +27,8 @@ export const options = {
       rate: RATE,
       timeUnit: '1s',
       duration: DURATION,
-      preAllocatedVUs: 20,
-      maxVUs: 200,
+      preAllocatedVUs: Math.max(20, RATE),
+      maxVUs: MAX_VUS,
     },
   },
   thresholds: {
