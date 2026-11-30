@@ -136,3 +136,27 @@ burstable instances (`t3.medium`, `db.t3.micro`) at 20 requests/s. Naive release
 failed 322–364 requests without contention; expand/contract with a 2 s timeout
 failed 0–2 in every condition; without a timeout under 15 s contention,
 expand/contract failed 241–243.
+
+## Amendment 1 (30 November 2026): load-generator fix and restart as `main-2`
+
+**What happened.** The first batch of `main-1` (about 200 runs, 29 November 2026)
+showed `dropped_requests` > 0 in every contended cell with a 2 s timeout or
+no timeout: about one second of requests per run (≈ 20 at 20 req/s, ≈ 100 at
+100 req/s), independent of the hold length. Cells with a 500 ms timeout or no
+contention had none. k6 pre-allocated only max(20, rate) virtual users and
+dropped requests while starting more when requests suddenly queued behind a
+blocked DDL.
+
+**Why it matters.** The pre-registered exclusion rule (section 5) excludes
+these runs, and re-running them unchanged would drop requests again. The drops
+fall unevenly across cells and would bias H2c (500 ms vs 2 s).
+
+**Change.** `load/k6-availability.js` pre-allocates all virtual users
+(`preAllocatedVUs = maxVUs = max(200, 4 × rate)`). Nothing else changes:
+factors, measures, exclusions and analysis are as registered.
+
+**Consequence.** The campaign restarts from zero as `main-2` at the commit that
+contains this amendment, with the same design and a new seed. The `main-1`
+batch is reported as pilot data, not used in the confirmatory analysis.
+Its results that do not depend on dropped requests (for example, no drops and
+0 failures in every 500 ms cell) are reported descriptively.

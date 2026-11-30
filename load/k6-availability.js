@@ -27,7 +27,10 @@ export const options = {
       rate: RATE,
       timeUnit: '1s',
       duration: DURATION,
-      preAllocatedVUs: Math.max(20, RATE),
+      // All VUs up front: starting VUs mid-run is slow, and when requests suddenly
+      // queue (a blocked DDL) k6 dropped about one second of requests while it
+      // started more (campaign main-1, batch 1). Pre-allocated, none are dropped.
+      preAllocatedVUs: MAX_VUS,
       maxVUs: MAX_VUS,
     },
   },
