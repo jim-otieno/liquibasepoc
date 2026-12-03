@@ -12,7 +12,7 @@ variable "name" {
 variable "instance_class" {
   description = "db.t3.micro is burstable: fine for wiring and small runs; use a non-burstable class (e.g. db.m7g.large) for timed experiments."
   type        = string
-  default     = "db.m6g.large"   # main campaign; size down afterwards with -var instance_class=db.t3.micro
+  default     = "db.t3.micro"    # wiring and small runs; use -var instance_class=db.m6g.large for timed campaigns
 }
 
 variable "engine_version" {

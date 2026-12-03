@@ -18,7 +18,7 @@ variable "db_instance" {
 variable "instance_type" {
   description = "t3.medium (4 GB) runs Jenkins plus the app build, two app instances, nginx and k6 for the probed pipeline. t3.micro (1 GB) only fits the Liquibase-only pipeline."
   type        = string
-  default     = "m6i.large"      # main campaign; size down afterwards with -var instance_type=t3.medium
+  default     = "t3.medium"      # probed pipeline; use -var instance_type=m6i.large for timed campaigns
 }
 
 variable "disk_gb" {
