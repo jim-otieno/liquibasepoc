@@ -32,6 +32,33 @@ TABLE_CAPTIONS = [  # in document order, after the status table (skipped)
     ("tab:tco", "Three-year cost, base case (USD)."),
     ("tab:threats", "Threats to validity and their mitigation."),
 ]
+TABLE_INTRO = {  # for tables that follow a heading directly
+    "tab:related": "Table~\\ref{tab:related} groups the related work by strand.",
+    "tab:factors": "Table~\\ref{tab:factors} lists the factors and their levels.",
+    "tab:measures": "Table~\\ref{tab:measures} defines the measures.",
+    "tab:apparatus": "Table~\\ref{tab:apparatus} describes the apparatus.",
+    "tab:failed": "Table~\\ref{tab:failed} gives the median failed requests per run in every cell.",
+    "tab:tests": "Table~\\ref{tab:tests} summarises the confirmatory tests.",
+    "tab:locks": "Table~\\ref{tab:locks} shows the lock behaviour of expand/contract under contention.",
+    "tab:replication": "Table~\\ref{tab:replication} compares expand/contract with replication-based migration.",
+    "tab:threats": "Table~\\ref{tab:threats} lists the threats to validity and how they were addressed.",
+}
+COLWIDTHS = {  # relative column widths per table (each list sums to its column count)
+    "tab:rqs": [0.30, 1.75, 0.95],
+    "tab:related": [0.75, 1.05, 1.20],
+    "tab:phases": [0.75, 1.40, 1.35, 0.50],
+    "tab:factors": [0.70, 0.90, 1.40],
+    "tab:measures": [0.80, 0.50, 1.70],
+    "tab:apparatus": [0.60, 1.15, 1.25],
+    "tab:failed": [0.75, 0.75, 1.15, 1.05, 1.20, 1.10],
+    "tab:tests": [1.15, 0.70, 0.80, 1.40, 0.95],
+    "tab:locks": [1.60, 0.85, 0.80, 0.75],
+    "tab:mutation": [2.20, 0.60, 0.55, 0.65, 1.00],
+    "tab:replication": [0.85, 1.00, 1.15, 1.00],
+    "tab:tcoinputs": [0.85, 1.45, 0.70],
+    "tab:tco": [1.30, 0.80, 1.05, 1.00, 1.05, 0.80],
+    "tab:threats": [0.45, 1.25, 1.30],
+}
 FIGURES = {  # number -> (file, label)
     "1": ("figures/fig1_phase_model.pdf", "fig:phases"),
     "2": ("figures/fig2_architecture.pdf", "fig:setup"),
@@ -157,13 +184,21 @@ def table_tex(tbl, label: str, caption: str) -> str:
         for c in cells:
             pars = [p for p in c if p.tag == "paragraph"]
             v = " ".join(inline(p) for p in pars)
+            # narrow cells: allow breaks after "/" and after hyphens between letters
+            v = re.sub(r"(?<=[A-Za-z])/(?=[A-Za-z])", r"/\\allowbreak{}", v)
+            v = re.sub(r"(?<=[A-Za-z])-(?=[A-Za-z])", r"-\\allowbreak{}", v)
             vals.append(r"\textbf{" + v + "}" if c.get("header") == "true" and v else v)
         vals += [""] * (ncol - len(vals))
         lines.append(" & ".join(vals) + r" \\")
         if i == 0:
             lines.append(r"\midrule")
-    spec = "X" * ncol if ncol > 2 else "lX"
-    return ("\\begin{table}[htbp]\n\\centering\\small\n\\caption{" + caption + "}\n\\label{" + label + "}\n"
+    widths = COLWIDTHS.get(label)
+    if widths and len(widths) == ncol:   # relative widths; tabularx needs them to sum to ncol
+        spec = "".join(f">{{\\hsize={w:.2f}\\hsize}}X" for w in widths)
+    else:
+        spec = "X" * ncol if ncol > 2 else "lX"
+    size = "\\footnotesize" if ncol >= 5 else "\\small"
+    return ("\\begin{table}[htbp]\n\\centering" + size + "\n\\caption{" + caption + "}\n\\label{" + label + "}\n"
             "\\begin{tabularx}{\\textwidth}{" + spec + "}\n\\toprule\n" + "\n".join(lines) +
             "\n\\bottomrule\n\\end{tabularx}\n\\end{table}\n")
 
@@ -212,7 +247,8 @@ def main(src: str, dst: str) -> None:
                 cap = ""
                 if i + 1 < len(blocks) and "".join(blocks[i + 1].itertext()).startswith(f"Figure {num}."):
                     cap = inline(blocks[i + 1])
-                    cap = re.sub(r"^\\emph\{Figure \d\.\}\s*", "", cap)
+                    # drop the doc's own "Figure N." prefix (already turned into Fig.~\ref)
+                    cap = re.sub(r"^\\emph\{(Figure \d|Fig\.~\\ref\{[^}]+\})\.\}\s*", "", cap)
                     i += 1
                 if not any(f"\\ref{{{label}}}" in o for o in out[-6:]):
                     out[-1] = add_ref(out[-1], f"Fig.~\\ref{{{label}}}")
@@ -230,7 +266,11 @@ def main(src: str, dst: str) -> None:
             out.append(f"\\begin{{{env}}}\n" + "\n".join(items) + f"\n\\end{{{env}}}\n")
         elif b.tag == "table":
             label, caption = next(tables)
-            out[-1] = add_ref(out[-1], f"Table~\\ref{{{label}}}")
+            if out[-1].lstrip().startswith(("\\section", "\\subsection")):
+                # table straight after a heading: introduce it with a sentence of its own
+                out.append(TABLE_INTRO.get(label, f"Table~\\ref{{{label}}} summarises this section.") + "\n")
+            else:
+                out[-1] = add_ref(out[-1], f"Table~\\ref{{{label}}}")
             out.append(table_tex(b, label, caption))
         i += 1
     open(dst, "w", encoding="utf-8").write("\n".join(out))

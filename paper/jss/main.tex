@@ -10,8 +10,10 @@
 \usepackage{graphicx}
 \usepackage{booktabs,tabularx}
 \usepackage{xcolor}
+\usepackage{microtype}
+\usepackage[htt]{hyphenat}   % allow breaks inside \texttt{} (long identifiers)
 \usepackage[hidelinks]{hyperref}
-\renewcommand{\tabularxcolumn}[1]{p{#1}}
+\renewcommand{\tabularxcolumn}[1]{>{\raggedright\arraybackslash\hspace{0pt}}p{#1}}   % ragged-right cells; \hspace lets a cell's first word hyphenate
 \setlength{\tabcolsep}{4pt}
 %% Open to-do notes print in red; \todo{} must be empty before submission.
 \newcommand{\todo}[1]{\textcolor{red}{#1}}

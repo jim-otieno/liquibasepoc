@@ -20,6 +20,19 @@ Manuscript for the *Journal of Systems and Software* (Elsevier), in the
 3. Recompile. Red text marks open to-dos; there must be none left at submission.
 4. Check the page count: JSS encourages fewer than 36 single-column pages (preprint layout).
 
+## Compile locally (MiKTeX on Windows)
+
+MiKTeX is installed (per user), with automatic package installation on.
+
+```powershell
+$env:PATH = "$env:LOCALAPPDATA\Programs\MiKTeX\miktexind;$env:PATH"
+cd paper\jss
+pdflatex main.tex; bibtex main; pdflatex main.tex; pdflatex main.tex
+```
+
+Current state: compiles with no errors, no undefined citations or references and
+no overfull lines; 30 pages in the 12pt preprint layout (JSS guide: under 36).
+
 ## Regenerate after editing the draft
 
 ```bash

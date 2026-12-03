@@ -1,0 +1,8 @@
+# LaTeX build output (regenerate with the commands in README.md)
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
+*.spl
+main.pdf
