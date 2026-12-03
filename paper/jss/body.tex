@@ -1,0 +1,535 @@
+
+\section{Introduction}
+
+The database is the last step of continuous deployment that still forces maintenance windows. Application servers can be replaced one at a time behind a load balancer, but a schema is shared by every version that is running. A single release can therefore fail requests in two distinct ways:
+
+\begin{enumerate}
+  \item \textbf{Lock queues.} A DDL statement that needs an exclusive lock waits behind a long-running query, and every later query on the table waits behind the DDL.
+  \item \textbf{Version incompatibility.} During a rolling restart, old and new application versions run against the same schema. A change that suits only one of them, such as a column rename, breaks the other.
+\end{enumerate}
+
+Practitioners know the remedy as \emph{expand and contract} (also called parallel change): add the new structure, write to both, migrate the data, switch reads, and remove the old structure last \citep{sato2014,ambler2006}. Commercial replication tools such as Oracle GoldenGate sidestep both mechanisms by building a changed copy and cutting over, at substantial licence and operational cost. The evidence for expand and contract is mostly grey literature, and the one controlled study we know of uses a bespoke tool on a single DBMS \citep{dejong2017}. The closest work with mainstream tooling applies Liquibase expand and contract inside Istio canary releases, but measures only the shift of service traffic, not the database change \citep{malhotra2024}. A master's thesis evaluated Liquibase expand and contract on replicated PostgreSQL, but measured database latency and throughput rather than the requests users see failing \citep{vankampen2022}. No study has measured, with mainstream tooling and under live traffic, how much each mechanism contributes to failed requests and which safeguard removes which.
+
+This paper encodes expand and contract as phase-labelled Liquibase changesets, enforces the phases with a linter and a CI/CD pipeline, and measures the result in a factorial experiment. It answers three questions (Table~\ref{tab:rqs}):
+
+\begin{table}[htbp]
+\centering\small
+\caption{Research questions and how each is measured.}
+\label{tab:rqs}
+\begin{tabularx}{\textwidth}{XXX}
+\toprule
+ & \textbf{Research question} & \textbf{Measured by} \\
+\midrule
+RQ1 & Does phase-structured expand and contract remove the failed requests that version incompatibility causes during a rolling deployment, compared with a naive one-release migration? & Failed requests per release; failures during the rolling restart \\
+RQ2 & Does a bounded lock timeout remove the failed requests that lock queues cause, and does its effect depend on the migration strategy? & Failed requests; blocked-session-seconds; longest lock wait; p99 latency \\
+RQ3 & Can both safeguards be checked before deployment, from the changelog alone? & Detection rate on injected defects (mutation analysis); false alarms on safe changes \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Cost relative to replication is compared analytically, not experimentally, in Section 6.3.
+
+The paper makes four contributions:
+
+\begin{itemize}
+  \item \textbf{A phase model} for schema change with two checkable invariants, compatibility and lock safety, mapped onto Liquibase labels and application feature-flag modes.
+  \item \textbf{An open-source artefact:} a phase linter, a reference changelog for two common migrations, and Jenkins and GitHub Actions pipelines that deploy one phase at a time with lock-timeout retry.
+  \item \textbf{A controlled experiment} on managed PostgreSQL under live traffic that separates the two failure mechanisms and shows that each safeguard removes one of them and not the other.
+  \item \textbf{Design rules} for practitioners, including that the lock timeout must sit clearly below the shortest timeout on the request path.
+\end{itemize}
+
+Section 2 reviews related work. Section 3 presents the approach and Section 4 the study design. Section 5 reports the results, Section 6 discusses them, Section 7 covers threats to validity and Section 8 concludes.
+
+
+\section{Background and related work}
+
+Prior work describes the patterns or builds bespoke tools; none evaluates pipeline-enforced expand and contract with mainstream tooling at the level of locks and failed requests.
+
+
+\subsection{How schema changes fail requests}
+
+In PostgreSQL, most \texttt{ALTER TABLE} forms take an ACCESS EXCLUSIVE lock. Lock requests queue in arrival order, so a DDL waiting behind a long-running reader also blocks every later reader and writer on the table. \texttt{lock\_timeout} bounds the wait; \texttt{CREATE INDEX CONCURRENTLY} and \texttt{NOT VALID} constraints avoid long exclusive locks altogether. Oracle offers the equivalent through \texttt{ddl\_lock\_timeout}, \texttt{ONLINE} index builds and \texttt{ENABLE NOVALIDATE}. \citep{postgresql16,oracle23ai}.
+
+The second mechanism is independent of locks. In a rolling deployment, versions N$-$1 and N serve traffic together, so every intermediate schema must suit both. The same holds for blue-green and canary deployments whenever the two versions share one database: they change where traffic goes, not what the shared schema looks like while it moves. The results of this study therefore apply to any deployment strategy in which old and new versions run against the same database; only strategies that give each version its own replicated database avoid the requirement (Section 6.2).
+
+
+\subsection{Related work} (Table~\ref{tab:related}).
+
+\begin{table}[htbp]
+\centering\small
+\caption{Related work and what each strand leaves open.}
+\label{tab:related}
+\begin{tabularx}{\textwidth}{XXX}
+\toprule
+\textbf{Strand} & \textbf{Representative work} & \textbf{What it leaves open} \\
+\midrule
+Zero-downtime schema evolution & \citet{dejong2017}, QuantumDB on PostgreSQL & Bespoke tool, one DBMS, no pipeline enforcement, no cost comparison \\
+Canary releases with database changes & \citet{malhotra2024}: Liquibase expand and contract contexts within Kubernetes and Istio canary releases & Only the service-level traffic shift is measured; the database technique is described, not evaluated; two phases; no lock safety; no baseline; pipeline integration named as future work \\
+Liquibase expand and contract, evaluated & \citet{vankampen2022}, master's thesis with ING: a Liquibase plugin for expand and contract on replicated PostgreSQL, synchronised by triggers; earlier work by \citet{dijkstra2021} on Oracle and by \citet{richter2021} on QuantumDB at ING & Not peer-reviewed; measures database latency and throughput under a benchmark, not failed user requests during a rolling deployment; no naive baseline or lock-timeout factor reported; no pipeline enforcement \\
+Database refactoring patterns & \citet{ambler2006}; \citet{sato2014}, ParallelChange & Prescriptive patterns, not evaluated empirically \\
+Schema evolution studies & \citet{curino2008}, Wikipedia schema history & Describe how schemas change, not how to deploy changes safely \\
+Online schema-change tools & gh-ost, pt-online-schema-change (MySQL) & MySQL only; evidence mostly grey literature \\
+Continuous delivery & \citet{humble2010}; \citet{forsgren2018} & Name the database as a bottleneck, without mechanisms \\
+Replication and CDC & Oracle GoldenGate, Debezium & Aimed at platform migrations, not routine releases \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\todo{[To do: a multivocal literature review \citep{garousi2019} over 2015--2026, to confirm the gap and add recent work on migration linting (for example squawk, strong\_migrations) and on Liquibase and Flyway practice. Add 2024--2026 citations.]}
+
+
+\subsection{Research gap}
+
+This is, to our knowledge, the first controlled and peer-reviewed study to:
+
+\begin{itemize}
+  \item measure the failed requests users see during a rolling deployment with Liquibase-based expand and contract, rather than describe the technique or measure database latency and throughput alone;
+  \item enforce the phase structure automatically in CI/CD;
+  \item separate the lock-queue and incompatibility mechanisms experimentally, under live traffic on a managed database;
+  \item compare three-year cost with commercial and open-source replication, analytically (Section 6.3).
+\end{itemize}
+
+The closest work is \citet{malhotra2024}, who mark Liquibase changesets with \texttt{expand} and \texttt{contract} contexts so that an old and a new service version share the schema during an Istio canary release. Their evaluation measures only the routing of service traffic (1,000 requests on a single-node cluster); the database technique is presented as a reference architecture, without a baseline, lock analysis or measurement. They name integration with the deployment pipeline as future work. This study supplies that pipeline, adds the migrate and harden phases and lock safety, and measures the database side against a naive baseline.
+
+The nearest empirical work is a master's thesis. \citet{vankampen2022}, with ING, built a Liquibase plugin that applies expand and contract to PostgreSQL, synchronised old and new columns with database triggers, and measured latency and throughput under a HammerDB workload, including synchronous and asynchronous replication. It extends \citeauthor{dijkstra2021}'s \citeyearpar{dijkstra2021} PDEng work with ING on Oracle; \citet{richter2021}, also with ING, applied the QuantumDB approach of \citet{dejong2017} to PostgreSQL. None of them reports failed requests during a rolling deployment, a naive baseline or lock timeouts as a factor. This study measures those, and synchronises in the application instead of in triggers.
+
+
+\section{Approach}
+
+Every breaking schema change is split into phases. Each phase uses only lock-safe DDL and leaves a schema that serves the application versions on both sides of it. Liquibase encodes the phases as labels, and the pipeline deploys one label at a time.
+
+
+\subsection{Phase model}
+
+The running example is migration C3, renaming \texttt{customer.customer\_name} to \texttt{full\_name}, with migration C6, an index on \texttt{customer.email}, deployed in the same expand phase (Table~\ref{tab:phases}).
+
+\begin{table}[htbp]
+\centering\small
+\caption{Phases of the running example: schema change and application mode after each.}
+\label{tab:phases}
+\begin{tabularx}{\textwidth}{XXXX}
+\toprule
+\textbf{Phase (Liquibase label)} & \textbf{Schema change} & \textbf{App version and mode after it} & \textbf{Reversible} \\
+\midrule
+baseline & \texttt{customer} with \texttt{customer\_name} & v1 \texttt{OLD\_ONLY} & --- \\
+expand & Add nullable \texttt{full\_name}; \texttt{CREATE INDEX CONCURRENTLY} & v2 \texttt{DUAL\_WRITE\_READ\_OLD} (writes both, reads old, shadow-compares) & Yes \\
+migrate & Gate: halt unless every \texttt{full\_name} is filled; backfill runs before it in batches & v2 & Yes \\
+harden & \texttt{CHECK (full\_name IS NOT NULL) NOT VALID}, then \texttt{VALIDATE}; drop NOT NULL on the old column & v3 \texttt{DUAL\_WRITE\_READ\_NEW}, then v4 \texttt{NEW\_ONLY} & Yes \\
+contract & Drop \texttt{customer\_name}, after approval & v4 & No (rollback fails on purpose) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+See Fig.~\ref{fig:phases}.
+
+\begin{figure*}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig1_phase_model.pdf}
+\caption{\emph{Fig.~\ref{fig:phases}.} The phase model for the running example. Each phase is one Liquibase label deployed on its own; the table shows the \texttt{customer} columns after it. Below, the application version serving traffic, rolled between phases. Every phase before contract can be rolled back while the older version still works; contract waits for manual approval and cannot be undone.}
+\label{fig:phases}
+\end{figure*}
+
+Two invariants define a correct decomposition:
+
+\begin{itemize}
+  \item \textbf{Compatibility invariant.} After each phase \emph{k}, the schema S(\emph{k}) supports the application version running before the phase and the one after it. CI checks this by running both versions' tests against each intermediate schema (\texttt{CompatibilityMatrixTest}, with Testcontainers).
+  \item \textbf{Lock-safety invariant.} Every DDL statement uses a non-blocking or metadata-only form, or is bounded by a lock timeout and retried. Each DDL changeset starts with \texttt{SET lock\_timeout = '\$\{lock\_timeout\}'} (PostgreSQL) or \texttt{ALTER SESSION SET ddl\_lock\_timeout} (Oracle). The deploy script retries with back-off when the timeout fires.
+\end{itemize}
+
+
+\subsection{Phase linter}
+
+The linter reads the changelog and rejects changesets that break either invariant, before anything reaches a database. Its rules (Table~\ref{tab:rules}):
+
+\begin{table}[htbp]
+\centering\small
+\caption{Rules of the phase linter. Warnings do not fail the build.}
+\label{tab:rules}
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+\textbf{Rule} & \textbf{Rejects} \\
+\midrule
+phase-label & A changeset without exactly one phase label \\
+breaking-change & \texttt{renameColumn}, \texttt{renameTable}, \texttt{modifyDataType}, or RENAME / ALTER TYPE in SQL \\
+destructive-outside-contract & Drops or \texttt{SET UNUSED} outside the contract phase \\
+locking-ddl & Plain \texttt{createIndex}, validated constraints, \texttt{addNotNullConstraint} \\
+concurrently-in-txn & \texttt{CREATE INDEX CONCURRENTLY} inside a transaction \\
+lock-timeout & DDL without \texttt{lock\_timeout} / \texttt{ddl\_lock\_timeout} \\
+rollback & A changeset without an explicit rollback \\
+duplicate-id & Two changesets with the same id \\
+Warnings: set-not-null, contract-guard, preconditions & SET NOT NULL without a validated CHECK; a contract precondition that does not halt; expand or contract without preconditions \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+On the reference changelog it reports 0 errors over 9 changesets. On the naive changelog used as the baseline arm it reports 6 errors, including breaking-change and locking-ddl.
+
+
+\subsection{Pipeline}
+
+The Jenkins pipeline lints the changelog, then deploys baseline, expand, migrate, harden and contract in order against a throwaway database. Between phases it rolls two application instances behind nginx into the next mode, draining each instance before restarting it. It also proves that expand rolls back, that the migrate gate halts before the backfill, and that contract waits for human approval. The same changelog runs in GitHub Actions on every push, against RDS through OIDC credentials (Fig.~\ref{fig:setup}).
+
+\begin{figure*}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig2_architecture.pdf}
+\caption{\emph{Fig.~\ref{fig:setup}.} Experimental setup. On the Jenkins host, the campaign driver starts one run at a time; each run lints the changelog and deploys it phase by phase through Liquibase against a fresh RDS database. k6 sends traffic through nginx to two application instances, which nginx drains before each restart. The lock sampler records blocked sessions every 100 ms, and the long reader creates controlled contention.}
+\label{fig:setup}
+\end{figure*}
+
+
+\section{Study design}
+
+The study follows design science research \citep{hevner2004}: the phase model, linter and pipeline are the artefact, and a randomised factorial experiment evaluates it. The experiment is reported following \citet{wohlin2012} and \citet{jedlitschka2005}.
+
+
+\subsection{Factors and arms} (Table~\ref{tab:factors}).
+
+\begin{table}[htbp]
+\centering\small
+\caption{Factors and levels in the pilot campaigns and in the pre-registered main campaign.}
+\label{tab:factors}
+\begin{tabularx}{\textwidth}{XXX}
+\toprule
+\textbf{Factor} & \textbf{Pilot campaigns} & \textbf{Main campaign (\texttt{main-2}, pre-registered)} \\
+\midrule
+Arm & Expand/contract; naive & Expand/contract; naive (one release: \texttt{renameColumn} + plain \texttt{createIndex}, then roll to v4) \\
+Lock timeout & 2 s; none & None; 500 ms; 2 s \\
+Contention (reader hold) & None; 15 s & None; 15 s; 60 s \\
+Request rate & 20 requests/s & 20; 100 requests/s \\
+Replicates per cell & 3 & 30 (36 cells, 1,080 runs) \\
+DBMS & PostgreSQL 16 on Amazon RDS & Same (Oracle: future work) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The long reader opens a transaction, reads the table, and holds it until a session queues behind it, then for a fixed time more. Contention is therefore the same in every run, whatever the tool's start-up time (9--13 s for Liquibase in a container, depending on the host).
+
+
+\subsection{Measures} (Table~\ref{tab:measures}).
+
+\begin{table}[htbp]
+\centering\small
+\caption{Measures, their sources and definitions.}
+\label{tab:measures}
+\begin{tabularx}{\textwidth}{XXX}
+\toprule
+\textbf{Measure} & \textbf{Source} & \textbf{Definition} \\
+\midrule
+Failed requests & k6 & Requests with an error, a 5xx status or no response within 2 s (404 counts as served) \\
+Availability & k6 & Served requests as a share of all requests, per phase and per run \\
+p95 / p99 latency & k6 & Per phase and per run \\
+Blocked-session-seconds & Lock sampler & Sum over 100 ms samples of sessions with a non-empty \texttt{pg\_blocking\_pids}, times 0.1 s \\
+Longest lock wait & Lock sampler & Largest \texttt{now() $-$ query\_start} of a blocked session \\
+Phase duration & Phase marks & Wall-clock time per phase \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Each k6 second is assigned to the single phase that contains its midpoint. The primary measure is \textbf{failed requests per release}. Availability percentages are not compared across arms, because the naive build is shorter and sends fewer requests.
+
+
+\subsection{Apparatus} (Table~\ref{tab:apparatus}).
+
+\begin{table}[htbp]
+\centering\small
+\caption{Apparatus of the pilot campaigns and of the main campaign.}
+\label{tab:apparatus}
+\begin{tabularx}{\textwidth}{XXX}
+\toprule
+\textbf{Component} & \textbf{Pilot campaigns} & \textbf{Main campaign} \\
+\midrule
+Database & RDS for PostgreSQL 16.13, \texttt{db.t3.micro} (burstable) & \texttt{db.m6g.large} (non-burstable), \texttt{max\_connections} 829 \\
+Pipeline host & Jenkins on EC2 \texttt{t3.medium} (burstable) & \texttt{m6i.large} (non-burstable) \\
+Application & Spring Boot 3.3, two instances behind nginx 1.27, Hikari pool 20 each & Same \\
+Load & k6 0.54 \citep{k6}, constant arrival rate (60\% GET, 30\% POST, 10\% PUT), 2 s timeout & Same, with max(200, 4 $\times$ rate) virtual users, all pre-allocated \\
+Migration tool & Liquibase Open Source 4.29.2 (Apache 2.0) \citep{liquibase}, in Docker & Same \\
+Data & 50,000 rows, fresh database per run & Same \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Each run is one Jenkins build in a throwaway database, with a 60 s warm-up and a 20 s steady window before the first schema change. A driver job runs the campaign in a randomised order from a fixed seed, one run at a time, and collects every run into one table.
+
+
+\subsection{Analysis}
+
+The analysis was pre-registered before \texttt{main-2} started \todo{[registration link and DOI]}. H1 compares arms within each of the 18 combinations of timeout, contention and rate; H2 compares timeout levels within each arm and rate under contention. Each comparison uses a two-sided Mann--Whitney U test \citep{mann1947}, with Holm correction \citep{holm1979} across all confirmatory tests together ($\alpha$ = 0.05). Effect sizes are Cliff's $\delta$ \citep{cliff1993} and Vargha--Delaney A12 \citep{vargha2000}, with 95\% bootstrap intervals (10,000 resamples). Runs in which k6 dropped requests are excluded and re-run. All tests were run once, on the complete campaign, with the analysis script unchanged from the registered commit; no interim data were tested.
+
+\textbf{Amendment 1.} The first 200 runs of the main campaign (\texttt{main-1}) showed that k6 dropped about one second of requests per contended run while starting virtual users on demand. The campaign was restarted as \texttt{main-2} with all virtual users pre-allocated; nothing else changed. \texttt{main-1} is reported as pilot data. Although the amendment planned a new shuffle seed, \texttt{main-2} reused the registered one; the run order was still fixed before any data existed.
+
+
+\section{Results}
+
+With a 500 ms lock timeout, expand/contract kept every release at the background failure level of its request rate in every contention condition, and with 2 s within 12 failed requests; every naive release failed hundreds to thousands of requests. Of the 42 pre-registered confirmatory tests, 39 were significant after Holm correction across all of them. The campaign \texttt{main-2} completed all 1,080 runs (30 per cell), every one successful, with no dropped requests.
+
+
+\subsection{Failed requests per release} (Table~\ref{tab:failed}).
+
+\begin{table}[htbp]
+\centering\small
+\caption{Median failed requests per run (whole build), main campaign, $n = 30$ per cell.}
+\label{tab:failed}
+\begin{tabularx}{\textwidth}{XXXXXX}
+\toprule
+\textbf{Reader hold} & \textbf{Lock timeout} & \textbf{Expand/contract, 20 req/s} & \textbf{Naive, 20 req/s} & \textbf{Expand/contract, 100 req/s} & \textbf{Naive, 100 req/s} \\
+\midrule
+None & none & 0 & 260 & 5 & 1,630 \\
+None & 500 ms & 0 & 259 & 5 & 1,644 \\
+None & 2 s & 0 & 260 & 4 & 1,644 \\
+15 s & none & 262 & 624 & 1,313 & 3,318 \\
+15 s & 500 ms & \textbf{0} & 287 & \textbf{5} & 1,666 \\
+15 s & 2 s & 1 & 279 & 8 & 1,670 \\
+60 s & none & 1,162 & 1,531 & 5,813 & 7,780 \\
+60 s & 500 ms & \textbf{0} & 267 & \textbf{4} & 1,664 \\
+60 s & 2 s & 2 & 266 & 12 & 1,696 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Medians of failed requests per run (whole build), n = 30 per cell. At 100 requests per second, expand/contract failed 0--9 requests per run (median 4.5) even without contention, none of them in the expand phase. \todo{[Locate these from \texttt{phases.csv}.]} Fig.~\ref{fig:failed} shows every run.
+
+\begin{figure*}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig3_failed_requests.pdf}
+\caption{\emph{Fig.~\ref{fig:failed}.} Failed requests per release for all 1,080 runs of \texttt{main-2}, one dot per run, by request rate (panels), contention (groups) and lock timeout. Bars are medians of 30 runs; the vertical scale is symmetric-logarithmic so that runs with no failures remain visible.}
+\label{fig:failed}
+\end{figure*}
+
+
+\subsection{Confirmatory tests} (Table~\ref{tab:tests}).
+
+\begin{table}[htbp]
+\centering\small
+\caption{Confirmatory tests (Holm correction across all 42) and exploratory results.}
+\label{tab:tests}
+\begin{tabularx}{\textwidth}{XXXXX}
+\toprule
+\textbf{Hypothesis} & \textbf{Tests} & \textbf{Significant (global Holm, $\alpha$ = 0.05)} & \textbf{Effect sizes (Cliff's $\delta$, 95\% bootstrap interval)} & \textbf{Verdict} \\
+\midrule
+H1: naive fails more than expand/contract, in each of 18 strata & 18 & 18 & $\delta$ = 1 [1, 1] in every stratum; p\_holm $\le$ 7.6 $\times$ 10$^{-10}$ & Supported \\
+H2a: under contention, a lock timeout fails fewer than none & 16 & 16 & $\delta$ = 1 [1, 1] in every stratum, both arms & Supported \\
+H2c: under contention, 500 ms fails fewer than 2 s & 8 & 5 & Expand/contract: $\delta$ = 0.63--1.00, all four significant. Naive: $\delta$ = $-$0.39 to +0.30; one significant in the opposite direction & Supported for expand/contract; not for naive \\
+H2b: without contention, the timeout has no effect & Descriptive & --- & Medians within 1 request at 20 req/s and within 14 (0.9\%) at 100 & Supported \\
+H3: the two effects add up (exploratory) & Exploratory & --- & Interaction contrast 84--342 failed requests (4--14\%); every 95\% interval excludes 0 & Near-additive, slightly super-additive \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+
+\subsection{RQ1: version incompatibility}
+
+The phase model removed the incompatibility failures in every condition: in all 18 strata, every naive run failed more requests than every expand/contract run. Outside the release phase, naive runs failed a median of 246 requests at 20 requests per second (range 226--284) and 1,526 at 100 (1,324--1,705): 12.3 and 15.3 seconds of total traffic, the time between the rename and the replacement of the last version 1 instance.
+
+
+\subsection{RQ2: lock queues} (Table~\ref{tab:locks}).
+
+\begin{table}[htbp]
+\centering\small
+\caption{Expand/contract under contention: lock behaviour by lock timeout (medians, 15\,s / 60\,s hold).}
+\label{tab:locks}
+\begin{tabularx}{\textwidth}{XXXX}
+\toprule
+\textbf{Expand/contract under contention (medians, 15 s / 60 s hold)} & \textbf{No timeout} & \textbf{2 s} & \textbf{500 ms} \\
+\midrule
+Longest lock wait & 15.00 / 59.99 s & 1.97 / 1.99 s & 0.45 / 0.49 s \\
+Blocked-session-seconds, 20 req/s & 577 / 2,420 & 84 / 168 & 6 / 12 \\
+p99 latency of the expand phase & 2.00 s (client cap) & 1.86 / 1.79 s & 0.36 / 0.29 s \\
+Expand phase duration & 26.4 / 72.2 s & 29.8 / 91.3 s & 26.9 / 85.0 s \\
+Failed requests, 20 req/s & 262 / 1,162 & 1 / 2 & 0 / 0 \\
+Failed requests, 100 req/s & 1,313 / 5,813 & 8 / 12 & 5 / 4 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{itemize}
+  \item \textbf{A simple model predicts the no-timeout failures.} Requests that arrive while the DDL waits fail once they have queued longer than the 2 s client timeout, so failures $\approx$ (hold $-$ 2 s) $\times$ rate. Predicted 260, 1,300, 1,160 and 5,800; observed medians 262, 1,313, 1,162 and 5,813, all within 1\%, and every one of the 120 runs within 1.8\%.
+  \item \textbf{500 ms removed the queue and the latency.} For expand/contract it held failures at the no-contention baseline and p99 latency at 0.29--0.36 s, against 1.79--1.86 s with 2 s, and it failed significantly fewer requests than 2 s in all four strata, by 1--8 per release. In the naive arm, where restart failures dominate, the two levels did not differ consistently.
+  \item \textbf{The cost is pipeline time.} Timed-out attempts, back-off and fresh Liquibase starts lengthened the expand phase under a 60 s hold to 85.0 s (500 ms) and 91.3 s (2 s), against 72.2 s without a timeout.
+\end{itemize}
+
+Fig.~\ref{fig:timeline} shows the mechanism in three representative runs with the same 15 s of contention at 20 requests per second. Without a timeout, the DDL waits the full 15 s, the application queries queued behind it rise to 40 within about 2 s and stay there, and from then on every request fails: 20 per second, 262 in all. The plateau at 40 equals the two application connection pools (2 $\times$ 20); further requests wait for a free connection rather than for the lock. With a 2 s timeout, the DDL waits twice, the queue builds to 40 and collapses each time it gives up, and only the oldest queued requests cross the client's 2 s limit (2 failures). With 500 ms, the queue never exceeds 9 and no request fails.
+
+\begin{figure*}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig4_lock_timeline.pdf}
+\caption{\emph{Fig.~\ref{fig:timeline}.} One run per lock timeout (expand/contract, 15 s reader, 20 requests per second; runs c0065, c0425 and c0244 of \texttt{main-2}). Time is seconds since the DDL first queued behind the reader; the shaded span is the reader's 15 s hold. Blue: application queries waiting for a lock, per 100 ms sample. Orange: periods in which the DDL itself waits. Red, right axis: failed requests per second.}
+\label{fig:timeline}
+\end{figure*}
+
+
+\subsection{Interaction}
+
+The interaction contrast, (naive, none) $-$ (naive, 2 s) $-$ (expand/contract, none) + (expand/contract, 2 s), was 84, 105, 342 and 284 failed requests in the four contended strata, each with a 95\% bootstrap interval excluding zero. That is 4--14\% of the naive no-timeout total: the combination is slightly worse than the sum of its parts, but each safeguard removes its own mechanism almost entirely.
+
+
+\subsection{RQ3: detection before deployment}
+
+The linter detected every injected unsafe defect (146 of 146 mutants) with the expected rule, raised no false alarm on nine safe changes, and missed only defects that a static check of the changelog cannot see.
+
+We evaluated the linter by mutation (not part of the pre-registration). Starting from the reference changelog, which it accepts with 0 findings, 20 defect operators each injected one known unsafe change into one changeset at a time, at every changeset where the operator applies (1--8 sites each, 146 mutants). A mutant counts as detected only when the expected rule fires. Two control groups check the other direction: nine safe, lock-safe changes that must produce no error, and three blind-spot operators (8 mutants) that represent real defects outside a static check's reach (Table~\ref{tab:mutation}).
+
+\begin{table}[htbp]
+\centering\small
+\caption{Mutation evaluation of the phase linter.}
+\label{tab:mutation}
+\begin{tabularx}{\textwidth}{XXXXX}
+\toprule
+\textbf{Group} & \textbf{Operators} & \textbf{Mutants} & \textbf{Flagged} & \textbf{Rules} \\
+\midrule
+Lock safety: plain or SQL index without CONCURRENTLY, CONCURRENTLY inside a transaction, lock timeout removed, validated CHECK or foreign key, addNotNullConstraint, addUniqueConstraint & 8 & 54 & 54 & locking-ddl, concurrently-in-txn, lock-timeout \\
+Compatibility: renameColumn, RENAME in SQL, modifyDataType, ALTER TYPE in SQL, drop column (change or SQL) or TRUNCATE outside contract & 7 & 53 & 53 & breaking-change, destructive-outside-contract \\
+Process: label missing, two labels, label outside the model, rollback missing, duplicate id & 5 & 39 & 39 & phase-label, rollback, duplicate-id \\
+\textbf{All unsafe} & \textbf{20} & \textbf{146} & \textbf{146 (100\%)} &  \\
+Warnings: SET NOT NULL without a CHECK, contract precondition not halting, preconditions removed & 3 & 12 & 12 & set-not-null, contract-guard, preconditions \\
+Safe changes (false-alarm check) & 9 & 9 & 0 & none \\
+Blind spots: NOT NULL column with a volatile default (table rewrite), lock timeout of 60 s, one unbatched backfill UPDATE & 3 & 8 & 0 & none (expected) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The blind spots mark the boundary of static checking. The linter verifies that a lock timeout is present, not that its value is small enough, and the experiment shows that value is what matters (Section 5.4): a run-time override such as \texttt{LOCK\_TIMEOUT=0} also passes it. It does not reason about table rewrites hidden in column defaults, or about the batching of DML. The naive changelog of the experiment was rejected with 6 errors (breaking-change, locking-ddl, phase-label and rollback). The evaluation runs as a regression test with the linter's unit tests. Future work will apply the linter to the changelogs of open-source projects to estimate how often these defects occur in practice.
+
+
+\subsection{Pilots and harness validity}
+
+\begin{itemize}
+  \item \textbf{Burstable pilots agree.} In the 12- and 24-run pilots on \texttt{t3.medium} and \texttt{db.t3.micro} at 20 requests per second, naive releases failed 322--364 requests, expand/contract with a 2 s timeout 0--2 in every condition, and without a timeout under a 15 s hold 240--243.
+  \item \textbf{Dropped requests were found and fixed.} In \texttt{main-1}, all 86 contended runs with a 2 s or no timeout dropped about one second of requests each. With all virtual users pre-allocated, \texttt{main-2} dropped none in 1,080 runs, and its no-timeout cells counted about 8\% more failures than \texttt{main-1}, roughly the requests previously dropped.
+  \item \textbf{Runs were repeatable.} At 100 requests per second, the range of failures within a cell was a median 11.6\% of the cell median (at most 19\%); the queue-model cells varied by under 2\%.
+\end{itemize}
+
+
+\section{Discussion}
+
+Zero-downtime schema change is two problems, and each safeguard solves only its own. Teams that adopt expand and contract but leave DDL unbounded remain exposed to lock queues; teams that set a lock timeout but ship a rename in one release remain exposed to incompatibility.
+
+
+\subsection{Design rules}
+
+\begin{enumerate}
+  \item \textbf{Decompose every breaking change.} Renames, type changes and drops go through expand, migrate, harden and contract; no release removes something the previous version still uses. A one-release rename cost 13--16 seconds of total traffic per release, whatever else was done.
+  \item \textbf{Set the lock timeout well below the request-path timeout.} With a 2 s client timeout, 500 ms held expand/contract at its no-contention baseline with p99 latency under 0.4 s. A 2 s timeout, equal to the client's, still let p99 reach 1.8 s and left a few failures at 100 requests per second. The confirmatory test (H2c) supports this, so a quarter of the shortest request-path timeout is a defensible default.
+  \item \textbf{Estimate the exposure before you deploy.} Without a lock timeout, a release that meets a blocking query fails about (hold $-$ client timeout) $\times$ request rate requests: 5,800 for a 60 s report at 100 requests per second. Without the phase model, it fails about (time to replace every old instance) $\times$ rate.
+  \item \textbf{Retry rather than wait.} A timed-out DDL gives up its place in the queue and the deploy script retries with back-off. The cost moves from users to pipeline time: up to 13--19 s longer per phase under a 60 s hold here.
+  \item \textbf{Drain before restarting.} Taking an instance out of the load balancer before stopping it removed intermittent restart failures (19 in one early pilot build; since then, expand/contract runs failed at most 9 requests outside the expand phase \todo{[confirm whether any fall in the restarts]}).
+  \item \textbf{Check before deploying.} Both invariants can be checked from the changelog. Lint the default lock timeout and forbid run-time overrides in production pipelines.
+  \item \textbf{Validate the load generator.} Starting virtual users on demand made k6 drop about one second of requests at the moment requests queued, exactly where the effect was measured. Report dropped requests with every availability measurement.
+\end{enumerate}
+
+
+\subsection{When replication is still justified} (Table~\ref{tab:replication}).
+
+\begin{table}[htbp]
+\centering\small
+\caption{Expand/contract compared with replication-based migration.}
+\label{tab:replication}
+\begin{tabularx}{\textwidth}{XXXX}
+\toprule
+\textbf{Dimension} & \textbf{Expand/contract with Liquibase} & \textbf{Oracle GoldenGate} & \textbf{Debezium (open-source CDC)} \\
+\midrule
+How locks are avoided & Lock-safe steps on the live database & Changed copy, replicated, then cut over & Same, through Kafka \\
+Compatibility handled in & Application (dual-write, feature flags) & Replication mapping; cutover at the end & Stream processing; cutover \\
+Granularity & Every release & Per migration project & Per migration project \\
+Extra infrastructure & None & Second database plus GoldenGate processes & Second database plus Kafka and Connect \\
+Licence (indicative) & Liquibase OSS 4.x, Apache 2.0 & USD 17,500 per processor plus USD 3,850 (22\%) support a year (list price, 2026) & Apache 2.0 \\
+Best for & Routine schema evolution & Engine upgrades, platform moves, very large reorganisations & Same, where open source is preferred \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Blue-green deployment with one shared database still needs the phase model, because both colours run against that database at once; replication-based blue-green avoids it by giving each colour its own copy, at the cost in the table. The approach does not replace replication for engine or platform changes, where the whole database moves. It removes the need for replication in routine, release-driven schema evolution, where most changes happen. The whole main campaign ran on two non-burstable instances costing about USD 0.25 an hour.
+
+
+\subsection{Three-year cost of ownership}
+
+For routine, release-driven breaking changes, expand/contract was the cheapest option in every scenario of an analytical cost model: USD 66,000 over three years in the base case, against USD 271,000 for Debezium and USD 432,000 for GoldenGate. It stays cheapest unless its extra engineering effort exceeds 37 hours per breaking change against Debezium or 59 against GoldenGate in the base case, and 27 hours in the least favourable scenario; the model assumes 8.
+
+The model (\texttt{analysis/tco\_model.py}) counts licences, infrastructure, one-off setup, operations and per-change engineering over three years for one production database. Prices are list prices; engineering hours are our assumptions, varied one at a time between the low and high values shown (Table~\ref{tab:tcoinputs}).
+
+\begin{table}[htbp]
+\centering\small
+\caption{Inputs of the three-year cost model.}
+\label{tab:tcoinputs}
+\begin{tabularx}{\textwidth}{XXX}
+\toprule
+\textbf{Input} & \textbf{Base (low--high)} & \textbf{Source} \\
+\midrule
+GoldenGate licence and support & USD 17,500 per processor; USD 3,850 per processor per year & Oracle price list \citep{oracle2026price} \\
+Licence count on AWS & 2 vCPU = 1 processor; source and target, 8 vCPU each: 8 processors (4--16 vCPU) & Oracle cloud licensing policy \citep{oracle2026cloud} \\
+Kafka for Debezium & 3 $\times$ MSK \texttt{kafka.m5.large} at USD 0.21/h; 100 GB each at USD 0.10/GB-month; one Connect worker \todo{[about USD 0.10/h; verify]} & AWS MSK pricing \citep{awsmsk2026} \\
+Replication target per migration & RDS \texttt{db.m6g.large}, USD 116/month, for 3 days (1--7) & RDS price list, via Bytebase \citep{bytebase2026} \\
+Breaking changes per year & 24 (6--60) & Assumption \\
+Engineering rate & USD 100/h (60--150) & Assumption \\
+Extra effort per change & Expand/contract 8 h (4--16); GoldenGate 24 h (16--40); Debezium 28 h (20--48) & Assumption \\
+Setup and operations & Setup 80 / 120 / 200 h; operations 0 / 4 / 8 h a month (expand/contract / GoldenGate / Debezium) & Assumption \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Table~\ref{tab:tco} gives the details.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Three-year cost, base case (USD).}
+\label{tab:tco}
+\begin{tabularx}{\textwidth}{XXXXXX}
+\toprule
+\textbf{3-year cost, base case (USD)} & \textbf{Licence} & \textbf{Infrastructure} & \textbf{Setup and operations} & \textbf{Per-change engineering} & \textbf{Total} \\
+\midrule
+Expand/contract & 0 & 0 & 8,000 & 57,600 & \textbf{65,600} \\
+Debezium & 0 & 20,983 & 48,800 & 201,600 & \textbf{271,383} \\
+GoldenGate & 232,400 & 824 & 26,400 & 172,800 & \textbf{432,424} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{itemize}
+  \item \textbf{Licences dominate GoldenGate.} Eight processor licences with three years of support cost USD 232,400 before any engineering, more than three times the whole expand/contract total.
+  \item \textbf{Engineering dominates the rest.} For expand/contract and Debezium, 74--88\% of the cost is per-change effort, so the conclusion rests on the effort assumptions. The break-even figure addresses this directly: expand/contract remains cheaper unless its extra effort per change exceeds 59 hours against GoldenGate or 37 against Debezium in the base case, and 27 hours in the least favourable scenario, where the organisation already owns GoldenGate licences.
+  \item \textbf{Infrastructure is minor.} Temporary replication targets cost under USD 1,000 over three years; the permanent Kafka estate costs about USD 20,000.
+\end{itemize}
+
+See Fig.~\ref{fig:tco}.
+
+\begin{figure*}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/fig5_tco.pdf}
+\caption{\emph{Fig.~\ref{fig:tco}.} Three-year total cost against the number of breaking schema changes a year, all other inputs at their base values. GoldenGate starts high because of licences; all three rise with the per-change engineering effort.}
+\label{fig:tco}
+\end{figure*}
+
+The model favours replication in two respects. It ignores the cost of downtime, which the experiment shows is zero for expand/contract with a lock timeout. It also writes off perpetual GoldenGate licences over three years, although they keep their value for other uses, such as engine upgrades and platform moves, where replication remains the right tool. Liquibase Open Source moved to the Functional Source License with version 5; this study uses 4.29 under Apache 2.0. Practitioner estimates of these efforts, planned as future work, would replace the assumptions.
+
+
+\subsection{Implications for research}
+
+Measuring at the level of locks and per-phase failures, rather than end-to-end downtime, made the two mechanisms separable, and a two-line queue model predicted the lock failures to within 1\%. The same harness can test other change types (type changes, table splits, foreign keys), Oracle, and trigger-based synchronisation. The approach also complements canary releases: a service mesh decides which users reach the new version \citep{malhotra2024}, while the phase model decides which schema both versions can share. Trigger-based synchronisation, as used by \citet{vankampen2022}, is the main alternative to the application-level dual-write tested here, and a natural next arm.
+
+
+\section{Threats to validity} (Table~\ref{tab:threats}).
+
+\begin{table}[htbp]
+\centering\small
+\caption{Threats to validity and their mitigation.}
+\label{tab:threats}
+\begin{tabularx}{\textwidth}{XXX}
+\toprule
+\textbf{Type} & \textbf{Threat} & \textbf{Mitigation} \\
+\midrule
+Construct & Failed requests depend on the client timeout (2 s): a longer timeout turns failures into latency & Report latency and blocked-session-seconds beside failures; future work: vary the client timeout \\
+Construct & The load generator can undercount failures (k6 dropped requests in \texttt{main-1}) & All virtual users pre-allocated; dropped requests recorded per run; runs with drops excluded by the pre-registered rule (0 of 1,080 in \texttt{main-2}) \\
+Construct & The naive arm is our own rendering of a one-release migration, and the linter's mutation operators are our own design & It uses only stock Liquibase changes (\texttt{renameColumn}, \texttt{createIndex}) and the common "migrate, then deploy" order; the operators cover every linter rule, are applied at every applicable changeset, and are checked against safe changes and blind spots future work: defects found in open-source changelogs \\
+Internal & Shared infrastructure and drift over a multi-day campaign & Non-burstable instances; one run at a time; a fresh database per run; randomised run order \\
+Internal & Tool start-up delays the DDL by 9--13 s & The reader holds for a fixed time after the DDL queues, not from a fixed start \\
+Internal & Protocol deviations & Amendment 1 (load-generator fix, restart); \texttt{main-2} reused the registered seed instead of a new one. Both reported here \\
+External & One DBMS, one table, two change types, 50,000 rows, 20 and 100 requests/s, a single unreplicated database instance & Future work: Oracle; more change types; 1M and 10M rows; higher rates; a replicated or Multi-AZ database, as \citet{vankampen2022} tested \\
+External & A lab application, not a production system & Future work: practitioner evaluation or an industrial case \\
+Conclusion & Many tests (42) on one dataset & Pre-registered tests with Holm correction across all 42; effect sizes with 95\% bootstrap intervals; the three non-significant results are reported \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+
+\section{Conclusion}
+
+Phase-structured expand and contract, encoded in Liquibase and enforced by a linter and pipeline, removed the failed requests that version incompatibility causes during rolling deployments: 13--16 seconds of traffic per release for a naive rename. A lock timeout well below the request-path timeout removed those that lock queues cause, which otherwise grew as (hold $-$ 2 s) $\times$ rate. Neither safeguard covered for the other. Together, with a 500 ms timeout, they kept every release at its no-contention baseline, with open-source tooling and no replication infrastructure. In the pre-registered campaign of 1,080 runs, 39 of 42 confirmatory tests were significant, with Cliff's $\delta$ = 1 for every comparison of the two arms and of a timeout against none.

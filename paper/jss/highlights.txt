@@ -1,0 +1,7 @@
+Highlights
+
+- Phased Liquibase migrations removed all version-incompatibility failures
+- Without a lock timeout, failures matched (hold - 2 s) x request rate within 1%
+- A 500 ms lock timeout kept releases at their no-contention failure baseline
+- A phase linter detected all 146 injected unsafe migration defects
+- Pre-registered experiment: 1,080 runs on Amazon RDS under live traffic
