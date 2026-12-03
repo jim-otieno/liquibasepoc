@@ -1,0 +1,16 @@
+assumption,base,low,high
+changes_per_year,24,6,60
+rate,100,60,150
+db_vcpus,8,4,16
+gg_already_licensed,False,False,True
+migration_days,3,1,7
+ec_setup_h,80,40,160
+ec_change_h,8,4,16
+gg_setup_h,120,,
+gg_ops_h_month,4,2,8
+gg_change_h,24,16,40
+dbz_setup_h,200,,
+dbz_ops_h_month,8,4,16
+dbz_change_h,28,20,48
+msk_brokers,3,,
+msk_storage_gb,100,,
