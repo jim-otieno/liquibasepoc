@@ -25,7 +25,7 @@ Manuscript for the *Journal of Systems and Software* (Elsevier), in the
 MiKTeX is installed (per user), with automatic package installation on.
 
 ```powershell
-$env:PATH = "$env:LOCALAPPDATA\Programs\MiKTeX\miktexind;$env:PATH"
+$env:PATH = "$env:LOCALAPPDATA\Programs\MiKTeX\miktex\bin\x64;$env:PATH"
 cd paper\jss
 pdflatex main.tex; bibtex main; pdflatex main.tex; pdflatex main.tex
 ```
