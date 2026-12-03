@@ -17,3 +17,13 @@ then one Holm correction over the 42 p-values of h1.csv and h2.csv together.
 Figure 3: `python analysis/figure_failed_requests.py runs.csv paper/figures/fig3_failed_requests.png`.
 
 The raw `runs.csv` goes in the replication package (Zenodo), not in git.
+
+## Linter mutation evaluation (RQ3)
+
+`linter_mutation.csv`: one row per mutant. 20 unsafe defect operators (146 mutants),
+3 warning operators (12), 9 safe changes (false-alarm check) and 3 blind-spot
+operators (8 mutants a static check cannot see). Produced by
+
+    python tools/phase-linter/mutation_eval.py --out paper/analysis/linter_mutation.csv
+
+and run as a regression test by `pytest tools/phase-linter`.

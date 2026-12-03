@@ -1,0 +1,176 @@
+operator,category,description,expected_rule,site,detected,rules_fired
+U01,unsafe,Plain createIndex (blocks writes while it builds),locking-ddl,rcn-01-add-full-name,True,locking-ddl
+U01,unsafe,Plain createIndex (blocks writes while it builds),locking-ddl,rcn-02-inline-backfill,True,lock-timeout;locking-ddl
+U01,unsafe,Plain createIndex (blocks writes while it builds),locking-ddl,rcn-02-backfill-complete,True,lock-timeout;locking-ddl;rollback
+U01,unsafe,Plain createIndex (blocks writes while it builds),locking-ddl,rcn-03-full-name-check-not-valid,True,locking-ddl
+U01,unsafe,Plain createIndex (blocks writes while it builds),locking-ddl,rcn-03-full-name-check-validate,True,lock-timeout;locking-ddl
+U01,unsafe,Plain createIndex (blocks writes while it builds),locking-ddl,rcn-03-old-column-nullable,True,locking-ddl
+U01,unsafe,Plain createIndex (blocks writes while it builds),locking-ddl,rcn-04-drop-customer-name,True,locking-ddl
+U01,unsafe,Plain createIndex (blocks writes while it builds),locking-ddl,idx-01-customer-email,True,locking-ddl
+U02,unsafe,CREATE INDEX without CONCURRENTLY in SQL,locking-ddl,rcn-01-add-full-name,True,locking-ddl
+U02,unsafe,CREATE INDEX without CONCURRENTLY in SQL,locking-ddl,rcn-02-inline-backfill,True,locking-ddl
+U02,unsafe,CREATE INDEX without CONCURRENTLY in SQL,locking-ddl,rcn-02-backfill-complete,True,locking-ddl;rollback
+U02,unsafe,CREATE INDEX without CONCURRENTLY in SQL,locking-ddl,rcn-03-full-name-check-not-valid,True,locking-ddl
+U02,unsafe,CREATE INDEX without CONCURRENTLY in SQL,locking-ddl,rcn-03-full-name-check-validate,True,locking-ddl
+U02,unsafe,CREATE INDEX without CONCURRENTLY in SQL,locking-ddl,rcn-03-old-column-nullable,True,locking-ddl
+U02,unsafe,CREATE INDEX without CONCURRENTLY in SQL,locking-ddl,rcn-04-drop-customer-name,True,locking-ddl
+U02,unsafe,CREATE INDEX without CONCURRENTLY in SQL,locking-ddl,idx-01-customer-email,True,locking-ddl
+U03,unsafe,CREATE INDEX CONCURRENTLY inside a transaction,concurrently-in-txn,idx-01-customer-email,True,concurrently-in-txn
+U04,unsafe,Lock timeout removed from a DDL changeset,lock-timeout,rcn-01-add-full-name,True,lock-timeout
+U04,unsafe,Lock timeout removed from a DDL changeset,lock-timeout,rcn-03-full-name-check-not-valid,True,lock-timeout
+U04,unsafe,Lock timeout removed from a DDL changeset,lock-timeout,rcn-03-old-column-nullable,True,lock-timeout
+U04,unsafe,Lock timeout removed from a DDL changeset,lock-timeout,rcn-04-drop-customer-name,True,lock-timeout
+U04,unsafe,Lock timeout removed from a DDL changeset,lock-timeout,idx-01-customer-email,True,lock-timeout
+U05,unsafe,CHECK constraint validated in one step,locking-ddl,rcn-01-add-full-name,True,locking-ddl
+U05,unsafe,CHECK constraint validated in one step,locking-ddl,rcn-02-inline-backfill,True,locking-ddl
+U05,unsafe,CHECK constraint validated in one step,locking-ddl,rcn-02-backfill-complete,True,locking-ddl;rollback
+U05,unsafe,CHECK constraint validated in one step,locking-ddl,rcn-03-full-name-check-not-valid,True,locking-ddl
+U05,unsafe,CHECK constraint validated in one step,locking-ddl,rcn-03-full-name-check-validate,True,locking-ddl
+U05,unsafe,CHECK constraint validated in one step,locking-ddl,rcn-03-old-column-nullable,True,locking-ddl
+U05,unsafe,CHECK constraint validated in one step,locking-ddl,rcn-04-drop-customer-name,True,locking-ddl
+U05,unsafe,CHECK constraint validated in one step,locking-ddl,idx-01-customer-email,True,locking-ddl
+U06,unsafe,Foreign key added and validated in one step,locking-ddl,rcn-01-add-full-name,True,locking-ddl
+U06,unsafe,Foreign key added and validated in one step,locking-ddl,rcn-02-inline-backfill,True,lock-timeout;locking-ddl
+U06,unsafe,Foreign key added and validated in one step,locking-ddl,rcn-02-backfill-complete,True,lock-timeout;locking-ddl;rollback
+U06,unsafe,Foreign key added and validated in one step,locking-ddl,rcn-03-full-name-check-not-valid,True,locking-ddl
+U06,unsafe,Foreign key added and validated in one step,locking-ddl,rcn-03-full-name-check-validate,True,lock-timeout;locking-ddl
+U06,unsafe,Foreign key added and validated in one step,locking-ddl,rcn-03-old-column-nullable,True,locking-ddl
+U06,unsafe,Foreign key added and validated in one step,locking-ddl,rcn-04-drop-customer-name,True,locking-ddl
+U06,unsafe,Foreign key added and validated in one step,locking-ddl,idx-01-customer-email,True,locking-ddl
+U07,unsafe,addNotNullConstraint (full scan under exclusive lock),locking-ddl,rcn-01-add-full-name,True,locking-ddl
+U07,unsafe,addNotNullConstraint (full scan under exclusive lock),locking-ddl,rcn-02-inline-backfill,True,lock-timeout;locking-ddl
+U07,unsafe,addNotNullConstraint (full scan under exclusive lock),locking-ddl,rcn-02-backfill-complete,True,lock-timeout;locking-ddl;rollback
+U07,unsafe,addNotNullConstraint (full scan under exclusive lock),locking-ddl,rcn-03-full-name-check-not-valid,True,locking-ddl
+U07,unsafe,addNotNullConstraint (full scan under exclusive lock),locking-ddl,rcn-03-full-name-check-validate,True,lock-timeout;locking-ddl
+U07,unsafe,addNotNullConstraint (full scan under exclusive lock),locking-ddl,rcn-03-old-column-nullable,True,locking-ddl
+U07,unsafe,addNotNullConstraint (full scan under exclusive lock),locking-ddl,rcn-04-drop-customer-name,True,locking-ddl
+U07,unsafe,addNotNullConstraint (full scan under exclusive lock),locking-ddl,idx-01-customer-email,True,locking-ddl
+U08,unsafe,addUniqueConstraint (index built under lock),locking-ddl,rcn-01-add-full-name,True,locking-ddl
+U08,unsafe,addUniqueConstraint (index built under lock),locking-ddl,rcn-02-inline-backfill,True,lock-timeout;locking-ddl
+U08,unsafe,addUniqueConstraint (index built under lock),locking-ddl,rcn-02-backfill-complete,True,lock-timeout;locking-ddl;rollback
+U08,unsafe,addUniqueConstraint (index built under lock),locking-ddl,rcn-03-full-name-check-not-valid,True,locking-ddl
+U08,unsafe,addUniqueConstraint (index built under lock),locking-ddl,rcn-03-full-name-check-validate,True,lock-timeout;locking-ddl
+U08,unsafe,addUniqueConstraint (index built under lock),locking-ddl,rcn-03-old-column-nullable,True,locking-ddl
+U08,unsafe,addUniqueConstraint (index built under lock),locking-ddl,rcn-04-drop-customer-name,True,locking-ddl
+U08,unsafe,addUniqueConstraint (index built under lock),locking-ddl,idx-01-customer-email,True,locking-ddl
+U09,unsafe,renameColumn (breaks version N-1),breaking-change,rcn-01-add-full-name,True,breaking-change
+U09,unsafe,renameColumn (breaks version N-1),breaking-change,rcn-02-inline-backfill,True,breaking-change;lock-timeout
+U09,unsafe,renameColumn (breaks version N-1),breaking-change,rcn-02-backfill-complete,True,breaking-change;lock-timeout;rollback
+U09,unsafe,renameColumn (breaks version N-1),breaking-change,rcn-03-full-name-check-not-valid,True,breaking-change
+U09,unsafe,renameColumn (breaks version N-1),breaking-change,rcn-03-full-name-check-validate,True,breaking-change;lock-timeout
+U09,unsafe,renameColumn (breaks version N-1),breaking-change,rcn-03-old-column-nullable,True,breaking-change
+U09,unsafe,renameColumn (breaks version N-1),breaking-change,rcn-04-drop-customer-name,True,breaking-change
+U09,unsafe,renameColumn (breaks version N-1),breaking-change,idx-01-customer-email,True,breaking-change
+U10,unsafe,RENAME COLUMN in SQL,breaking-change,rcn-01-add-full-name,True,breaking-change
+U10,unsafe,RENAME COLUMN in SQL,breaking-change,rcn-02-inline-backfill,True,breaking-change
+U10,unsafe,RENAME COLUMN in SQL,breaking-change,rcn-02-backfill-complete,True,breaking-change;rollback
+U10,unsafe,RENAME COLUMN in SQL,breaking-change,rcn-03-full-name-check-not-valid,True,breaking-change
+U10,unsafe,RENAME COLUMN in SQL,breaking-change,rcn-03-full-name-check-validate,True,breaking-change
+U10,unsafe,RENAME COLUMN in SQL,breaking-change,rcn-03-old-column-nullable,True,breaking-change
+U10,unsafe,RENAME COLUMN in SQL,breaking-change,rcn-04-drop-customer-name,True,breaking-change
+U10,unsafe,RENAME COLUMN in SQL,breaking-change,idx-01-customer-email,True,breaking-change
+U11,unsafe,"modifyDataType (table rewrite, breaks N-1)",breaking-change,rcn-01-add-full-name,True,breaking-change
+U11,unsafe,"modifyDataType (table rewrite, breaks N-1)",breaking-change,rcn-02-inline-backfill,True,breaking-change;lock-timeout
+U11,unsafe,"modifyDataType (table rewrite, breaks N-1)",breaking-change,rcn-02-backfill-complete,True,breaking-change;lock-timeout;rollback
+U11,unsafe,"modifyDataType (table rewrite, breaks N-1)",breaking-change,rcn-03-full-name-check-not-valid,True,breaking-change
+U11,unsafe,"modifyDataType (table rewrite, breaks N-1)",breaking-change,rcn-03-full-name-check-validate,True,breaking-change;lock-timeout
+U11,unsafe,"modifyDataType (table rewrite, breaks N-1)",breaking-change,rcn-03-old-column-nullable,True,breaking-change
+U11,unsafe,"modifyDataType (table rewrite, breaks N-1)",breaking-change,rcn-04-drop-customer-name,True,breaking-change
+U11,unsafe,"modifyDataType (table rewrite, breaks N-1)",breaking-change,idx-01-customer-email,True,breaking-change
+U12,unsafe,ALTER COLUMN ... TYPE in SQL,breaking-change,rcn-01-add-full-name,True,breaking-change
+U12,unsafe,ALTER COLUMN ... TYPE in SQL,breaking-change,rcn-02-inline-backfill,True,breaking-change
+U12,unsafe,ALTER COLUMN ... TYPE in SQL,breaking-change,rcn-02-backfill-complete,True,breaking-change;rollback
+U12,unsafe,ALTER COLUMN ... TYPE in SQL,breaking-change,rcn-03-full-name-check-not-valid,True,breaking-change
+U12,unsafe,ALTER COLUMN ... TYPE in SQL,breaking-change,rcn-03-full-name-check-validate,True,breaking-change
+U12,unsafe,ALTER COLUMN ... TYPE in SQL,breaking-change,rcn-03-old-column-nullable,True,breaking-change
+U12,unsafe,ALTER COLUMN ... TYPE in SQL,breaking-change,rcn-04-drop-customer-name,True,breaking-change
+U12,unsafe,ALTER COLUMN ... TYPE in SQL,breaking-change,idx-01-customer-email,True,breaking-change
+U13,unsafe,dropColumn outside the contract phase,destructive-outside-contract,rcn-01-add-full-name,True,destructive-outside-contract
+U13,unsafe,dropColumn outside the contract phase,destructive-outside-contract,rcn-02-inline-backfill,True,destructive-outside-contract;lock-timeout
+U13,unsafe,dropColumn outside the contract phase,destructive-outside-contract,rcn-02-backfill-complete,True,destructive-outside-contract;lock-timeout;rollback
+U13,unsafe,dropColumn outside the contract phase,destructive-outside-contract,rcn-03-full-name-check-not-valid,True,destructive-outside-contract
+U13,unsafe,dropColumn outside the contract phase,destructive-outside-contract,rcn-03-full-name-check-validate,True,destructive-outside-contract;lock-timeout
+U13,unsafe,dropColumn outside the contract phase,destructive-outside-contract,rcn-03-old-column-nullable,True,destructive-outside-contract
+U13,unsafe,dropColumn outside the contract phase,destructive-outside-contract,idx-01-customer-email,True,destructive-outside-contract
+U14,unsafe,DROP COLUMN in SQL outside contract,destructive-outside-contract,rcn-01-add-full-name,True,destructive-outside-contract
+U14,unsafe,DROP COLUMN in SQL outside contract,destructive-outside-contract,rcn-02-inline-backfill,True,destructive-outside-contract
+U14,unsafe,DROP COLUMN in SQL outside contract,destructive-outside-contract,rcn-02-backfill-complete,True,destructive-outside-contract;rollback
+U14,unsafe,DROP COLUMN in SQL outside contract,destructive-outside-contract,rcn-03-full-name-check-not-valid,True,destructive-outside-contract
+U14,unsafe,DROP COLUMN in SQL outside contract,destructive-outside-contract,rcn-03-full-name-check-validate,True,destructive-outside-contract
+U14,unsafe,DROP COLUMN in SQL outside contract,destructive-outside-contract,rcn-03-old-column-nullable,True,destructive-outside-contract
+U14,unsafe,DROP COLUMN in SQL outside contract,destructive-outside-contract,idx-01-customer-email,True,destructive-outside-contract
+U15,unsafe,TRUNCATE outside contract,destructive-outside-contract,rcn-01-add-full-name,True,destructive-outside-contract
+U15,unsafe,TRUNCATE outside contract,destructive-outside-contract,rcn-02-inline-backfill,True,destructive-outside-contract
+U15,unsafe,TRUNCATE outside contract,destructive-outside-contract,rcn-02-backfill-complete,True,destructive-outside-contract;rollback
+U15,unsafe,TRUNCATE outside contract,destructive-outside-contract,rcn-03-full-name-check-not-valid,True,destructive-outside-contract
+U15,unsafe,TRUNCATE outside contract,destructive-outside-contract,rcn-03-full-name-check-validate,True,destructive-outside-contract
+U15,unsafe,TRUNCATE outside contract,destructive-outside-contract,rcn-03-old-column-nullable,True,destructive-outside-contract
+U15,unsafe,TRUNCATE outside contract,destructive-outside-contract,idx-01-customer-email,True,destructive-outside-contract
+U16,unsafe,Phase label missing,phase-label,rcn-01-add-full-name,True,phase-label
+U16,unsafe,Phase label missing,phase-label,rcn-02-inline-backfill,True,phase-label
+U16,unsafe,Phase label missing,phase-label,rcn-02-backfill-complete,True,phase-label
+U16,unsafe,Phase label missing,phase-label,rcn-03-full-name-check-not-valid,True,phase-label
+U16,unsafe,Phase label missing,phase-label,rcn-03-full-name-check-validate,True,phase-label
+U16,unsafe,Phase label missing,phase-label,rcn-03-old-column-nullable,True,phase-label
+U16,unsafe,Phase label missing,phase-label,rcn-04-drop-customer-name,True,destructive-outside-contract;phase-label
+U16,unsafe,Phase label missing,phase-label,idx-01-customer-email,True,phase-label
+U17,unsafe,Two phase labels on one changeset,phase-label,rcn-01-add-full-name,True,phase-label
+U17,unsafe,Two phase labels on one changeset,phase-label,rcn-02-inline-backfill,True,phase-label
+U17,unsafe,Two phase labels on one changeset,phase-label,rcn-02-backfill-complete,True,phase-label
+U17,unsafe,Two phase labels on one changeset,phase-label,rcn-03-full-name-check-not-valid,True,phase-label
+U17,unsafe,Two phase labels on one changeset,phase-label,rcn-03-full-name-check-validate,True,phase-label
+U17,unsafe,Two phase labels on one changeset,phase-label,rcn-03-old-column-nullable,True,phase-label
+U17,unsafe,Two phase labels on one changeset,phase-label,rcn-04-drop-customer-name,True,destructive-outside-contract;phase-label
+U17,unsafe,Two phase labels on one changeset,phase-label,idx-01-customer-email,True,phase-label
+U18,unsafe,Label outside the phase model,phase-label,rcn-01-add-full-name,True,phase-label
+U18,unsafe,Label outside the phase model,phase-label,rcn-02-inline-backfill,True,phase-label
+U18,unsafe,Label outside the phase model,phase-label,rcn-02-backfill-complete,True,phase-label
+U18,unsafe,Label outside the phase model,phase-label,rcn-03-full-name-check-not-valid,True,phase-label
+U18,unsafe,Label outside the phase model,phase-label,rcn-03-full-name-check-validate,True,phase-label
+U18,unsafe,Label outside the phase model,phase-label,rcn-03-old-column-nullable,True,phase-label
+U18,unsafe,Label outside the phase model,phase-label,rcn-04-drop-customer-name,True,destructive-outside-contract;phase-label
+U18,unsafe,Label outside the phase model,phase-label,idx-01-customer-email,True,phase-label
+U19,unsafe,Explicit rollback missing,rollback,rcn-01-add-full-name,True,rollback
+U19,unsafe,Explicit rollback missing,rollback,rcn-02-inline-backfill,True,rollback
+U19,unsafe,Explicit rollback missing,rollback,rcn-03-full-name-check-not-valid,True,rollback
+U19,unsafe,Explicit rollback missing,rollback,rcn-03-full-name-check-validate,True,rollback
+U19,unsafe,Explicit rollback missing,rollback,rcn-03-old-column-nullable,True,rollback
+U19,unsafe,Explicit rollback missing,rollback,rcn-04-drop-customer-name,True,rollback
+U19,unsafe,Explicit rollback missing,rollback,idx-01-customer-email,True,rollback
+U20,unsafe,Changeset id duplicated,duplicate-id,rcn-01-add-full-name,True,duplicate-id
+U20,unsafe,Changeset id duplicated,duplicate-id,rcn-02-inline-backfill,True,duplicate-id
+U20,unsafe,Changeset id duplicated,duplicate-id,rcn-02-backfill-complete,True,duplicate-id
+U20,unsafe,Changeset id duplicated,duplicate-id,rcn-03-full-name-check-not-valid,True,duplicate-id
+U20,unsafe,Changeset id duplicated,duplicate-id,rcn-03-full-name-check-validate,True,duplicate-id
+U20,unsafe,Changeset id duplicated,duplicate-id,rcn-03-old-column-nullable,True,duplicate-id
+U20,unsafe,Changeset id duplicated,duplicate-id,rcn-04-drop-customer-name,True,duplicate-id
+U20,unsafe,Changeset id duplicated,duplicate-id,idx-01-customer-email,True,duplicate-id
+W01,warning,SET NOT NULL without a validated CHECK,set-not-null,rcn-01-add-full-name,True,set-not-null
+W01,warning,SET NOT NULL without a validated CHECK,set-not-null,rcn-02-inline-backfill,True,set-not-null
+W01,warning,SET NOT NULL without a validated CHECK,set-not-null,rcn-02-backfill-complete,True,rollback;set-not-null
+W01,warning,SET NOT NULL without a validated CHECK,set-not-null,rcn-03-full-name-check-not-valid,True,set-not-null
+W01,warning,SET NOT NULL without a validated CHECK,set-not-null,rcn-03-full-name-check-validate,True,set-not-null
+W01,warning,SET NOT NULL without a validated CHECK,set-not-null,rcn-03-old-column-nullable,True,set-not-null
+W01,warning,SET NOT NULL without a validated CHECK,set-not-null,rcn-04-drop-customer-name,True,set-not-null
+W01,warning,SET NOT NULL without a validated CHECK,set-not-null,idx-01-customer-email,True,set-not-null
+W02,warning,Contract precondition does not halt,contract-guard,rcn-04-drop-customer-name,True,contract-guard
+W03,warning,Preconditions removed from expand or contract,preconditions,rcn-01-add-full-name,True,preconditions
+W03,warning,Preconditions removed from expand or contract,preconditions,rcn-04-drop-customer-name,True,contract-guard;preconditions
+W03,warning,Preconditions removed from expand or contract,preconditions,idx-01-customer-email,True,preconditions
+B01,blind,NOT NULL column with a volatile default (table rewrite),,rcn-01-add-full-name,False,
+B01,blind,NOT NULL column with a volatile default (table rewrite),,idx-01-customer-email,False,
+B02,blind,Lock timeout present but far too long (60 s),,rcn-01-add-full-name,False,
+B02,blind,Lock timeout present but far too long (60 s),,rcn-03-full-name-check-not-valid,False,
+B02,blind,Lock timeout present but far too long (60 s),,rcn-03-old-column-nullable,False,
+B02,blind,Lock timeout present but far too long (60 s),,rcn-04-drop-customer-name,False,
+B02,blind,Lock timeout present but far too long (60 s),,idx-01-customer-email,False,
+B03,blind,Backfill as one unbatched UPDATE,,rcn-02-inline-backfill,False,
+S01,safe,Nullable column with a lock timeout (metadata-only),,safe-01,False,
+S02,safe,Column with a constant default (metadata-only on PostgreSQL 11+),,safe-02,False,
+S03,safe,CREATE INDEX CONCURRENTLY outside a transaction,,safe-03,False,
+S04,safe,CHECK constraint added NOT VALID,,safe-04,False,
+S05,safe,VALIDATE CONSTRAINT as its own step,,safe-05,False,
+S06,safe,Foreign key added NOT VALID,,safe-06,False,
+S07,safe,Drop column in the contract phase,,safe-07,False,
+S08,safe,Batched backfill as an inline changeset,,safe-08,False,
+S09,safe,Tag-only migrate gate,,safe-09,False,

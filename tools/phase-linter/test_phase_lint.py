@@ -152,3 +152,9 @@ def test_naive_changelog_is_rejected():
     """The naive arm (A0) is the one-release rename + plain index: every unsafe rule fires."""
     findings = phase_lint.lint(REPO / "db" / "changelog" / "db.changelog-naive.yaml")
     assert {"phase-label", "breaking-change", "locking-ddl"} <= rules(findings)
+
+
+def test_mutation_evaluation(capsys):
+    """Every injected unsafe defect is detected and no safe change is flagged (RQ3)."""
+    import mutation_eval
+    assert mutation_eval.main([]) == 0, capsys.readouterr().out
